@@ -535,6 +535,53 @@ def test_plan_job_uses_restricted_claude_flags():
     assert "--max-budget-usd" in cmd
 
 
+def test_normal_job_passes_claude_mcp_and_allowed_tool_flags(monkeypatch):
+    import gateway
+
+    monkeypatch.setattr(gateway, "CLAUDE_MCP_CONFIGS", [r"C:\Users\me\search-mcp.json"])
+    monkeypatch.setattr(gateway, "CLAUDE_ALLOWED_TOOLS", ["WebSearch", "mcp__search__query"])
+    job_id = gateway.create_job(
+        "ou_user1",
+        "om_1",
+        "search current weather",
+        "default",
+        gateway.PROJECTS["default"],
+        job_type="claude",
+    )
+    job = gateway.get_job(job_id)
+
+    captured = {}
+
+    class DoneProc:
+        pid = 1
+        returncode = 0
+        stdin = FakeStdin()
+
+        def poll(self):
+            return 0
+
+        def communicate(self, timeout=None):
+            return ('{"result":"ok"}', "")
+
+    def fake_popen(cmd, cwd):
+        captured["cmd"] = cmd
+        return DoneProc()
+
+    with patch("gateway._popen_claude", side_effect=fake_popen):
+        result, ok = gateway.run_claude_for_job(job, threading.Event())
+
+    assert ok is True
+    assert result == "ok"
+    cmd = captured["cmd"]
+    assert "--mcp-config" in cmd
+    assert cmd[cmd.index("--mcp-config") + 1] == r"C:\Users\me\search-mcp.json"
+    assert "--allowedTools" in cmd
+    tools_idx = cmd.index("--allowedTools")
+    assert cmd[tools_idx + 1 : tools_idx + 3] == ["WebSearch", "mcp__search__query"]
+    assert "--permission-mode" not in cmd
+    assert "--bare" not in cmd
+
+
 def test_claude_session_id_is_saved_from_claude_output():
     import gateway
 

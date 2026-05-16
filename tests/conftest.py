@@ -46,6 +46,8 @@ def reset_gateway_state(tmp_path, monkeypatch):
     gateway.DB_PATH = tmp_path / "gateway.sqlite3"
     gateway.PROJECTS = {"default": str(Path.cwd())}
     gateway.ALLOWED_SENDERS = []
+    gateway.CLAUDE_ALLOWED_TOOLS = []
+    gateway.CLAUDE_MCP_CONFIGS = []
     monkeypatch.setattr(gateway, "add_reaction", lambda *args, **kwargs: None)
     gateway.seen_events.clear()
     gateway.init_db(recover_running=True)

@@ -112,6 +112,8 @@ Interaction model:
 | `CLAUDE_WORKING_DIR` | Claude Code working directory | Current directory |
 | `CLAUDE_MAX_TURNS` | Max agentic turns per request | 10 |
 | `CLAUDE_TIMEOUT` | Timeout per request (seconds) | 300 |
+| `CLAUDE_MCP_CONFIGS` | Optional Claude Code MCP config file(s), separated by `;` or `,` | Empty |
+| `CLAUDE_ALLOWED_TOOLS` | Optional tools allowed in non-interactive Claude Code runs, e.g. `WebSearch` | Empty |
 | `CLAUDE_PLAN_MAX_TURNS` | Max turns for optional `!plan` quick-plan jobs | 1 |
 | `CLAUDE_PLAN_TIMEOUT` | Timeout for optional `!plan` quick-plan jobs (seconds) | 120 |
 | `CLAUDE_PLAN_CONTEXT_MAX_CHARS` | Read-only context budget preloaded for optional `!plan` | 18000 |
@@ -161,6 +163,8 @@ The gateway intentionally does not implement its own commit, PR, CI, or code-rev
 Send natural language or native Claude Code slash commands to ask Claude Code to follow the repository's native workflow, permissions, hooks, skills, MCP servers, GitHub CLI, or GitHub Actions.
 The gateway owns the mobile control plane: Feishu ingress, persistent jobs, approvals, logs, cancellation, project allowlists, and concise status reporting.
 
+For MCP/search, the gateway does not manage servers itself. It launches Claude Code in `--print` mode and can pass through Claude Code's own config/permission flags via `CLAUDE_MCP_CONFIGS` and `CLAUDE_ALLOWED_TOOLS`. This keeps MCP ownership inside Claude Code while making mobile runs match your trusted CLI setup.
+
 ## FAQ
 
 ### Message is garbled on Windows
@@ -174,6 +178,10 @@ Fixed in current version. The gateway bypasses Windows `cmd.exe` to preserve new
 ### How to find my open_id?
 
 Run `lark-cli auth status --json` and look for `userOpenId` in the output.
+
+### Claude Code can search in TUI, but not through Feishu
+
+The gateway runs Claude Code as a non-interactive `--print` subprocess from the selected project directory. If `claude mcp list` in that directory does not show your search MCP server, configure the same project/user MCP source or set `CLAUDE_MCP_CONFIGS` to the config file path. If Claude tries built-in `WebSearch` and the log shows `permission_denials`, set `CLAUDE_ALLOWED_TOOLS=WebSearch` and restart the gateway.
 
 ## Architecture
 

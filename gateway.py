@@ -57,6 +57,21 @@ WATCHDOG_FAILURE_THRESHOLD: int = int(os.environ.get("LARK_GATEWAY_WATCHDOG_FAIL
 EVENT_KEY = "im.message.receive_v1"
 
 
+def _split_env_values(raw: str) -> list[str]:
+    parts: list[str] = []
+    for chunk in re.split(r"[;,]", raw):
+        chunk = chunk.strip().strip('"').strip("'")
+        if chunk:
+            parts.append(chunk)
+    return parts
+
+
+CLAUDE_ALLOWED_TOOLS: list[str] = _split_env_values(os.environ.get("CLAUDE_ALLOWED_TOOLS", ""))
+CLAUDE_MCP_CONFIGS: list[str] = _split_env_values(
+    os.environ.get("CLAUDE_MCP_CONFIGS") or os.environ.get("CLAUDE_MCP_CONFIG", "")
+)
+
+
 def _parse_projects(raw: str | None = None) -> dict[str, str]:
     """解析项目白名单。格式：name=path;other=C:\\repo\\other"""
     raw = os.environ.get("LARK_PROJECTS", "") if raw is None else raw
@@ -1208,12 +1223,20 @@ def extract_claude_session_id(stdout: bytes | str) -> str | None:
     return None
 
 
+def _extend_claude_runtime_flags(cmd: list[str]) -> None:
+    if CLAUDE_MCP_CONFIGS:
+        cmd.extend(["--mcp-config", *CLAUDE_MCP_CONFIGS])
+    if CLAUDE_ALLOWED_TOOLS:
+        cmd.extend(["--allowedTools", *CLAUDE_ALLOWED_TOOLS])
+
+
 def call_claude(prompt: str, cwd: str | None = None) -> str:
     cmd = CLAUDE_CLI + [
         "-p", prompt,
         "--output-format", "json",
         "--max-turns", str(MAX_TURNS),
     ]
+    _extend_claude_runtime_flags(cmd)
     run_cwd = cwd or WORKING_DIR
     log.info("CLAUDE prompt=%s cwd=%s", prompt[:200], run_cwd)
     try:
@@ -1524,6 +1547,8 @@ def run_claude_for_job(job: sqlite3.Row, cancel_event: threading.Event) -> tuple
         "--output-format", "json",
         "--max-turns", str(PLAN_MAX_TURNS if is_plan else MAX_TURNS),
     ]
+    if not is_plan:
+        _extend_claude_runtime_flags(cmd)
     if is_plan:
         cmd.extend(["--bare", "--no-session-persistence"])
     if bound_session and bound_session["claude_session_id"]:
@@ -2191,6 +2216,10 @@ def format_doctor(sender_id: str) -> str:
 
     claude_ok, claude_detail = claude_cli_health()
     lines.append(f"{_status_mark(claude_ok)} Claude Code：{claude_detail}")
+    mcp_detail = f"显式透传 {len(CLAUDE_MCP_CONFIGS)} 个配置" if CLAUDE_MCP_CONFIGS else "使用 Claude Code 默认配置"
+    tools_detail = "、".join(CLAUDE_ALLOWED_TOOLS) if CLAUDE_ALLOWED_TOOLS else "未显式允许额外工具"
+    lines.append(f"Claude MCP：{mcp_detail}")
+    lines.append(f"Claude 工具权限：{tools_detail}")
 
     lines.append(f"{_status_mark(bool(ALLOWED_SENDERS))} 发送者白名单：{'已配置' if ALLOWED_SENDERS else '未配置，当前允许所有发送者'}")
 
