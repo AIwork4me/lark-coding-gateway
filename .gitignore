@@ -4,6 +4,7 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 gateway.log
+.lark_gateway/
 dist/
 build/
 .env

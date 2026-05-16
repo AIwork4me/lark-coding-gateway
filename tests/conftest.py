@@ -2,6 +2,7 @@
 
 import json
 import pytest
+from pathlib import Path
 
 
 def make_event(
@@ -37,9 +38,17 @@ def sample_event_json():
 
 
 @pytest.fixture(autouse=True)
-def reset_seen_events():
-    """每个测试前清空全局去重集合"""
+def reset_gateway_state(tmp_path, monkeypatch):
+    """每个测试使用隔离 SQLite 状态，避免真实飞书 reaction 和跨测试去重。"""
     import gateway
+    gateway.stop_worker(timeout=1)
+    gateway.STATE_DIR = tmp_path
+    gateway.DB_PATH = tmp_path / "gateway.sqlite3"
+    gateway.PROJECTS = {"default": str(Path.cwd())}
+    gateway.ALLOWED_SENDERS = []
+    monkeypatch.setattr(gateway, "add_reaction", lambda *args, **kwargs: None)
     gateway.seen_events.clear()
+    gateway.init_db(recover_running=True)
     yield
+    gateway.stop_worker(timeout=1)
     gateway.seen_events.clear()

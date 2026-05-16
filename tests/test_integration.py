@@ -86,7 +86,7 @@ def test_simulated_error_on_startup():
 
 
 def test_e2e_mock_full_flow():
-    """模拟完整流程：事件 → Claude → 回复"""
+    """模拟完整流程：事件 → 入队 → worker 执行 → 回复"""
     import gateway
     gateway.ALLOWED_SENDERS = []
 
@@ -97,28 +97,39 @@ def test_e2e_mock_full_flow():
         {"type": "result", "result": "Found 5 files:\n- main.go\n- go.mod"},
     ])
 
-    claude_mock = MagicMock()
-    claude_mock.returncode = 0
-    claude_mock.stdout = claude_output
-    claude_mock.stderr = ""
-
     reply_calls = []
-    def track_reply(message_id, text, use_markdown=True):
+    def track_reply(message_id, text, use_markdown=True, **kwargs):
         reply_calls.append({"message_id": message_id, "text": text, "markdown": use_markdown})
 
-    with patch("gateway.subprocess.run", return_value=claude_mock) as mock_run, \
-         patch("gateway.send_reply", side_effect=track_reply):
+    with patch("gateway.send_reply", side_effect=track_reply):
         gateway.handle_event(event)
 
-    # 验证调用包含 claude -p "list files"
-    cmd_str = " ".join(mock_run.call_args[0][0])
-    assert "claude" in cmd_str
-    assert "-p" in mock_run.call_args[0][0]
-    assert "list files" in mock_run.call_args[0][0]
+    jobs = gateway.list_recent_jobs("ou_user1")
+    assert len(jobs) == 1
+    assert jobs[0]["prompt"] == "list files"
+    assert "已创建任务 #1" in reply_calls[0]["text"]
 
-    # 验证回复结果
-    assert len(reply_calls) == 1
-    assert "main.go" in reply_calls[0]["text"]
+    proc = MagicMock()
+    stdin = MagicMock()
+    proc.stdin = stdin
+    proc.poll.side_effect = [0]
+    proc.communicate.return_value = (claude_output, "")
+    proc.returncode = 0
+
+    with patch("gateway.subprocess.Popen", return_value=proc) as mock_popen, \
+         patch("gateway.send_reply", side_effect=track_reply):
+        job = gateway.claim_next_job()
+        cancel_event = MagicMock()
+        cancel_event.is_set.return_value = False
+        result, ok = gateway.run_claude_for_job(job, cancel_event)
+
+    cmd = mock_popen.call_args[0][0]
+    assert "--print" in cmd
+    assert "--input-format" in cmd
+    stdin.write.assert_called_once_with(b"list files")
+    stdin.close.assert_called_once()
+    assert ok is True
+    assert "main.go" in result
 
 
 def test_e2e_mock_unauthorized():
@@ -134,19 +145,22 @@ def test_e2e_mock_unauthorized():
 
 
 def test_e2e_mock_claude_error():
-    """模拟 Claude Code 返回错误"""
+    """模拟 Claude Code job 返回错误"""
     import gateway
-    gateway.ALLOWED_SENDERS = []
+    job_id = gateway.create_job("ou_user1", "om_001", "bad command", "default", gateway.PROJECTS["default"])
+    job = gateway.claim_next_job()
 
-    event = make_event(content="bad command")
-    claude_mock = MagicMock()
-    claude_mock.returncode = 1
-    claude_mock.stderr = "Error: permission denied"
+    proc = MagicMock()
+    proc.poll.side_effect = [0]
+    proc.communicate.return_value = ("", "Error: permission denied")
+    proc.returncode = 1
 
-    with patch("gateway.subprocess.run", return_value=claude_mock), \
-         patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(event)
+    cancel_event = MagicMock()
+    cancel_event.is_set.return_value = False
+    with patch("gateway.subprocess.Popen", return_value=proc):
+        result, ok = gateway.run_claude_for_job(job, cancel_event)
 
-        # 第二次调用（结果）应包含错误信息
-        result_call = mock_reply.call_args_list[-1]
-        assert "执行出错" in result_call[0][1]
+    assert job_id == job["id"]
+    assert ok is False
+    assert "执行出错" in result
+    assert "permission denied" in result

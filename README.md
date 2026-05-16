@@ -14,9 +14,10 @@ Phone Feishu ◄── Feishu Server ◄── lark-cli +messages-reply ◄─�
 
 1. You send a message to your Feishu bot from your phone
 2. `lark-cli` receives it via WebSocket (no public IP needed)
-3. Gateway forwards it to Claude Code running on your computer
-4. Claude executes the task (read code, edit files, run tests)
-5. Result is sent back to your phone as a rich markdown message
+3. Gateway stores the request as a persistent SQLite job
+4. A background worker runs Claude Code in the selected whitelisted project
+5. You can check status, read logs, or cancel the job from Feishu
+6. Result is sent back to your phone as a markdown message
 
 ## Quick Start
 
@@ -54,16 +55,31 @@ lark-cli auth login --domain im --recommend  # Authorize as user
 ### Step 4: Install and Run Gateway
 
 ```bash
-git clone https://github.com/yourname/lark-coding-gateway.git
+git clone https://github.com/AIwork4me/lark-coding-gateway.git
 cd lark-coding-gateway
 pip install -e .
 
 # Set environment variables
 export LARK_ALLOWED_SENDERS="ou_your_open_id"    # Your Feishu open_id
-export CLAUDE_WORKING_DIR="/path/to/your/project" # Where Claude works
+export LARK_PROJECTS="app=/path/to/app;api=/path/to/api" # Whitelisted projects
+export CLAUDE_WORKING_DIR="/path/to/your/project"        # Fallback default project
 
 # Start gateway
 python gateway.py
+```
+
+On Windows, the gateway can be managed as a quiet background process:
+
+```powershell
+Copy-Item .env.example .env
+notepad .env
+
+.\scripts\start_gateway.ps1
+.\scripts\stop_gateway.ps1
+
+# Optional: start automatically when you log in to the office PC
+.\scripts\install_startup_task.ps1
+.\scripts\uninstall_startup_task.ps1
 ```
 
 ### Step 5: Use It
@@ -72,7 +88,10 @@ Open Feishu on your phone, find your bot, and send a message:
 
 ```
 You: list all TODO comments in the Go files
-Bot: Found 5 TODO comments: ...
+Bot: Created job #1 in project `app`
+
+You: /status 1
+Bot: Job #1 is running...
 ```
 
 ## Configuration
@@ -80,24 +99,62 @@ Bot: Found 5 TODO comments: ...
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `LARK_ALLOWED_SENDERS` | Allowed sender open_id (comma-separated) | Allow all |
+| `LARK_PROJECTS` | Whitelisted projects, formatted as `name=path;name2=path2` | `default=$CLAUDE_WORKING_DIR` |
 | `CLAUDE_WORKING_DIR` | Claude Code working directory | Current directory |
 | `CLAUDE_MAX_TURNS` | Max agentic turns per request | 10 |
 | `CLAUDE_TIMEOUT` | Timeout per request (seconds) | 300 |
+| `CLAUDE_PLAN_MAX_TURNS` | Max turns for `/plan` jobs | 1 |
+| `CLAUDE_PLAN_TIMEOUT` | Timeout for `/plan` jobs (seconds) | 120 |
+| `CLAUDE_PLAN_CONTEXT_MAX_CHARS` | Read-only context budget preloaded for `/plan` | 18000 |
+| `LARK_GATEWAY_DB` | SQLite database path | `.lark_gateway/gateway.sqlite3` |
+| `LARK_GATEWAY_STATE_DIR` | State directory for DB and job logs | `.lark_gateway/` |
+| `LARK_GATEWAY_WATCHDOG_INTERVAL` | Health-check interval for worker and Feishu event consumer | 30 |
+| `LARK_GATEWAY_WATCHDOG_FAILURE_THRESHOLD` | Consecutive event bus failures before restarting the consumer | 2 |
 
 ## Special Commands
 
 | Command | Description |
 |---------|-------------|
-| `/new` | Start a new Claude session |
-| `/status` | Show gateway status |
-| `/project <path>` | Change working directory |
+| `/help` | Show available commands |
+| `/doctor` | Check gateway, Feishu event bus, worker, DB, projects, and Claude CLI health |
+| `/dashboard` | Show mobile control dashboard |
+| `/status` | Show gateway status and recent jobs |
+| `/status <id>` | Show one job |
+| `/projects` | List whitelisted projects |
+| `/project <name>` | Switch active project |
+| `/sessions` | List project sessions |
+| `/new-session <name>` | Create and activate a rolling-context session |
+| `/session <id\|name>` | Switch active session |
+| `/close-session` | Close current session |
+| `/run <prompt>` | Create a background Claude job |
+| `/new <prompt>` | Alias of `/run` for now |
+| `/plan <prompt>` | Ask Claude for a fast read-only implementation plan with gateway-preloaded context |
+| `/diff` | Show git status and diff stat |
+| `/test [command]` | Run auto-detected tests; custom command requires approval |
+| `/approvals` | List pending approvals |
+| `/approve <id>` | Approve a pending action |
+| `/reject <id>` | Reject a pending action |
+| `/cancel [id]` | Cancel a queued/running job |
+| `/retry <id>` | Clone and rerun a failed or cancelled core job |
+| `/logs <id>` | Show the tail of a job log |
+| `/morning` | Generate a morning remote-work report |
 
 ## Security
 
 - **Set `LARK_ALLOWED_SENDERS`** to restrict who can control your Claude Code
+- **Set `LARK_PROJECTS`** to restrict which repositories Claude can operate on
 - Only P2P (private) messages are processed; group messages are ignored
-- Event deduplication prevents duplicate execution
+- Event deduplication is persisted in SQLite to prevent duplicate execution after retries
 - Idempotent message replies prevent spam
+- Jobs, logs, active project, and event IDs survive gateway restarts
+- Custom shell test commands are approval-gated through `/approve` / `/reject`
+- Runtime cancellation kills the process tree on Windows so wrapper commands cannot leave child processes behind
+
+## Product Boundary
+
+The gateway intentionally does not implement its own commit, PR, CI, or code-review workflow.
+Use `/run` to ask Claude Code to follow the repository's native workflow, permissions, hooks, skills, MCP servers, GitHub CLI, or GitHub Actions.
+The gateway owns the mobile control plane: Feishu ingress, persistent jobs, approvals, logs, cancellation, project allowlists, and concise status reporting.
 
 ## FAQ
 
@@ -119,6 +176,12 @@ Run `lark-cli auth status --json` and look for `userOpenId` in the output.
 gateway.py               Main entry point
   ├── _resolve_lark_cmd()   Resolve lark-cli path (bypass cmd.exe on Windows)
   ├── _decode_bytes()       Auto-detect UTF-8/GBK encoding
+  ├── init_db()             Persistent SQLite state
+  ├── handle_command()      Feishu command router
+  ├── create_job()          Persistent background job creation
+  ├── start_worker()        Background Claude worker
+  ├── create_session()      Rolling context sessions
+  ├── create_approval()     Approval-gated actions
   ├── add_reaction()        Send emoji reaction (acknowledgment)
   ├── send_reply()          Send markdown reply via lark-cli
   ├── call_claude()         Invoke Claude Code CLI

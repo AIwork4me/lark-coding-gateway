@@ -11,6 +11,9 @@ dev = ["pytest>=8.0", "pytest-mock>=3.14"]
 [project.scripts]
 lark-gateway = "gateway:main"
 
+[tool.hatch.build.targets.wheel]
+only-include = ["gateway.py"]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

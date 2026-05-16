@@ -6,15 +6,18 @@ from tests.conftest import make_event
 
 
 def test_valid_event_processed():
-    """合法 p2p text 事件应被处理"""
-    with patch("gateway.send_reply") as mock_reply, \
-         patch("gateway.call_claude", return_value="result text"):
+    """合法 p2p text 事件应入队并回复任务号"""
+    with patch("gateway.send_reply") as mock_reply:
         import gateway
         gateway.handle_event(make_event(content="do something"))
 
-        # emoji ack + 结果回复
         assert mock_reply.call_count == 1
-        mock_reply.assert_called_with("om_001", "result text", use_markdown=True)
+        sent_text = mock_reply.call_args[0][1]
+        assert "已创建任务 #1" in sent_text
+        assert "`queued`" in sent_text
+        jobs = gateway.list_recent_jobs("ou_user1")
+        assert len(jobs) == 1
+        assert jobs[0]["prompt"] == "do something"
 
 
 def test_invalid_json_ignored():
@@ -27,27 +30,24 @@ def test_invalid_json_ignored():
 
 def test_dedup_same_event_id():
     """同一 event_id 只处理一次"""
-    with patch("gateway.send_reply"), \
-         patch("gateway.call_claude", return_value="ok"):
+    with patch("gateway.send_reply") as mock_reply:
         import gateway
         evt = make_event(event_id="evt_dup")
         gateway.handle_event(evt)
         gateway.handle_event(evt)  # 第二次应被忽略
 
-        import gateway as g
-        assert g.call_claude.call_count == 1  # type: ignore[attr-defined]
+        assert mock_reply.call_count == 1
+        assert len(gateway.list_recent_jobs("ou_user1")) == 1
 
 
 def test_different_event_ids_processed():
     """不同 event_id 都应被处理"""
-    with patch("gateway.send_reply"), \
-         patch("gateway.call_claude", return_value="ok"):
+    with patch("gateway.send_reply"):
         import gateway
         gateway.handle_event(make_event(event_id="evt_001"))
         gateway.handle_event(make_event(event_id="evt_002"))
 
-        import gateway as g
-        assert g.call_claude.call_count == 2  # type: ignore[attr-defined]
+        assert len(gateway.list_recent_jobs("ou_user1")) == 2
 
 
 def test_interactive_message_ignored():
@@ -84,15 +84,14 @@ def test_whitespace_content_ignored():
 
 def test_whitelist_allowed():
     """白名单中的 sender 应被允许"""
-    with patch("gateway.send_reply"), \
-         patch("gateway.call_claude", return_value="ok"):
+    with patch("gateway.send_reply") as mock_reply:
         import gateway
         original = gateway.ALLOWED_SENDERS
         gateway.ALLOWED_SENDERS = ["ou_user1"]
         try:
             gateway.handle_event(make_event(sender_id="ou_user1"))
-            import gateway as g
-            assert g.call_claude.call_count == 1  # type: ignore[attr-defined]
+            assert mock_reply.call_count == 1
+            assert len(gateway.list_recent_jobs("ou_user1")) == 1
         finally:
             gateway.ALLOWED_SENDERS = original
 
@@ -112,39 +111,36 @@ def test_whitelist_blocked():
 
 def test_whitelist_empty_allows_all():
     """白名单为空时允许所有人"""
-    with patch("gateway.send_reply"), \
-         patch("gateway.call_claude", return_value="ok"):
+    with patch("gateway.send_reply"):
         import gateway
         gateway.ALLOWED_SENDERS = []
         gateway.handle_event(make_event(sender_id="ou_anyone"))
-        import gateway as g
-        assert g.call_claude.call_count == 1  # type: ignore[attr-defined]
+        assert len(gateway.list_recent_jobs("ou_anyone")) == 1
 
 
-def test_long_result_truncated():
-    """超过 4000 字符的结果应被截断"""
+def test_format_job_completion_truncates_long_result():
+    """超过限制的结果在飞书回复里应被截断"""
     long_result = "A" * 5000
-    with patch("gateway.send_reply") as mock_reply, \
-         patch("gateway.call_claude", return_value=long_result):
-        import gateway
-        gateway.handle_event(make_event())
+    import gateway
+    job_id = gateway.create_job("ou_user1", "om_001", "task", "default", gateway.PROJECTS["default"])
+    gateway.update_job(job_id, status="succeeded", result=long_result)
 
-        result_call = mock_reply.call_args_list[-1]
-        sent_text = result_call[0][1]
-        assert len(sent_text) < 4500  # 截断后 + 后缀
-        assert "已截断" in sent_text
+    sent_text = gateway.format_job_completion(job_id)
+    assert len(sent_text) < 4500  # 截断后 + 后缀
+    assert "已截断" in sent_text
 
 
-def test_call_order_ack_then_result():
-    """应先发"正在处理"再发结果"""
+def test_call_order_ack_then_queue_reply():
+    """应先 reaction 确认，再回复入队结果"""
     call_order = []
-    def track_reply(message_id, text, use_markdown=True):
-        call_order.append(text)
+    def track_reply(message_id, text, use_markdown=True, **kwargs):
+        call_order.append("reply")
+    def track_reaction(*args, **kwargs):
+        call_order.append("reaction")
 
     with patch("gateway.send_reply", side_effect=track_reply), \
-         patch("gateway.call_claude", return_value="final answer"), \
-         patch("gateway.add_reaction"):
+         patch("gateway.add_reaction", side_effect=track_reaction):
         import gateway
         gateway.handle_event(make_event())
 
-        assert call_order[0] == "final answer"
+        assert call_order == ["reaction", "reply"]
