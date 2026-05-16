@@ -25,8 +25,8 @@ def test_session_commands_create_switch_and_close():
     import gateway
 
     with patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(make_event(event_id="s1", message_id="m1", content="/new-session feature-x"))
-        gateway.handle_event(make_event(event_id="s2", message_id="m2", content="/sessions"))
+        gateway.handle_event(make_event(event_id="s1", message_id="m1", content="!new-session feature-x"))
+        gateway.handle_event(make_event(event_id="s2", message_id="m2", content="!sessions"))
 
     active = gateway.get_active_session("ou_user1")
     assert active["name"] == "feature-x"
@@ -35,7 +35,7 @@ def test_session_commands_create_switch_and_close():
     assert mock_reply.call_args_list[0].kwargs["use_markdown"] is False
 
     with patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(make_event(event_id="s3", message_id="m3", content="/close-session"))
+        gateway.handle_event(make_event(event_id="s3", message_id="m3", content="!close-session"))
 
     assert "已关闭会话" in mock_reply.call_args[0][1]
     assert gateway.get_active_session("ou_user1") is None
@@ -68,7 +68,7 @@ def test_diff_command_returns_git_summary():
 
     with patch("gateway.git_diff_summary", return_value="diff summary") as mock_diff, \
          patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(make_event(content="/diff"))
+        gateway.handle_event(make_event(content="!diff"))
 
     mock_diff.assert_called_once()
     assert mock_reply.call_args[0][1] == "diff summary"
@@ -104,7 +104,7 @@ def test_test_command_auto_detects_and_queues_job(tmp_path):
     gateway.init_db()
 
     with patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(make_event(content="/test"))
+        gateway.handle_event(make_event(content="!test"))
 
     job = gateway.list_recent_jobs("ou_user1", 1)[0]
     assert job["job_type"] == "test"
@@ -116,7 +116,7 @@ def test_custom_test_requires_approval():
     import gateway
 
     with patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(make_event(content="/test npm run slow"))
+        gateway.handle_event(make_event(content="!test npm run slow"))
 
     approvals = gateway.list_pending_approvals("ou_user1")
     assert len(approvals) == 1
@@ -137,7 +137,7 @@ def test_approve_custom_test_creates_test_job():
     )
 
     with patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(make_event(content=f"/approve {approval_id}"))
+        gateway.handle_event(make_event(content=f"!approve {approval_id}"))
 
     job = gateway.list_recent_jobs("ou_user1", 1)[0]
     assert job["job_type"] == "test"
@@ -146,15 +146,17 @@ def test_approve_custom_test_creates_test_job():
     assert "创建任务" in mock_reply.call_args[0][1]
 
 
-def test_delivery_commands_are_not_gateway_core():
+def test_slash_delivery_commands_forward_to_claude_code():
     import gateway
 
     with patch("gateway.send_reply") as mock_reply:
         gateway.handle_event(make_event(event_id="c1", message_id="m1", content="/commit test commit"))
 
-    assert "未知命令 `/commit`" in mock_reply.call_args[0][1]
     assert gateway.list_pending_approvals("ou_user1") == []
-    assert gateway.list_recent_jobs("ou_user1") == []
+    job = gateway.list_recent_jobs("ou_user1", 1)[0]
+    assert job["job_type"] == "claude"
+    assert job["prompt"] == "/commit test commit"
+    assert "已创建任务" in mock_reply.call_args[0][1]
 
 
 def test_dashboard_shows_pending_approval_and_session():
@@ -173,7 +175,7 @@ def test_dashboard_shows_pending_approval_and_session():
     assert "morning" in text
     assert "custom_test" in text
     assert "建议下一步" in text
-    assert "`/approvals`" in text
+    assert "`!approvals`" in text
 
 
 def test_dashboard_recommends_retry_for_failed_job():
@@ -187,7 +189,7 @@ def test_dashboard_recommends_retry_for_failed_job():
         text = gateway.format_dashboard("ou_user1")
 
     assert "最近失败" in text
-    assert f"`/retry {job_id}`" in text
+    assert f"`!retry {job_id}`" in text
 
 
 def test_dashboard_hides_failed_job_after_successful_retry():
@@ -205,7 +207,7 @@ def test_dashboard_hides_failed_job_after_successful_retry():
         text = gateway.format_dashboard("ou_user1")
 
     assert f"#{retry_id} `succeeded`" in text
-    assert f"`/retry {original_id}`" not in text
+    assert f"`!retry {original_id}`" not in text
     assert "最近失败：\n无" in text
 
 
@@ -252,7 +254,7 @@ def test_dashboard_hides_failed_job_when_newer_equivalent_succeeded():
         text = gateway.format_dashboard("ou_user1")
 
     assert f"#{new_id} `succeeded`" in text
-    assert f"`/retry {old_id}`" not in text
+    assert f"`!retry {old_id}`" not in text
     assert "最近失败：\n无" in text
 
 
@@ -304,10 +306,12 @@ def test_pr_and_ci_commands_are_not_gateway_core():
         gateway.handle_event(make_event(event_id="p2", message_id="m2", content="/ci"))
 
     replies = [call.args[1] for call in mock_reply.call_args_list]
-    assert any("未知命令 `/pr`" in reply for reply in replies)
-    assert any("未知命令 `/ci`" in reply for reply in replies)
+    assert all("已创建任务" in reply for reply in replies)
     assert gateway.list_pending_approvals("ou_user1") == []
-    assert gateway.list_recent_jobs("ou_user1") == []
+    jobs = gateway.list_recent_jobs("ou_user1", 2)
+    prompts = {job["prompt"] for job in jobs}
+    assert "/pr Add gateway workflow" in prompts
+    assert "/ci" in prompts
 
 
 def test_retry_failed_job_creates_new_queued_job():
@@ -317,7 +321,7 @@ def test_retry_failed_job_creates_new_queued_job():
     gateway.update_job(original_id, status="failed", finished_at=gateway._now(), result="timeout")
 
     with patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(make_event(content=f"/retry {original_id}"))
+        gateway.handle_event(make_event(content=f"!retry {original_id}"))
 
     jobs = gateway.list_recent_jobs("ou_user1", 2)
     assert jobs[0]["id"] != original_id
@@ -333,7 +337,7 @@ def test_retry_running_job_is_rejected():
     gateway.update_job(original_id, status="running")
 
     with patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(make_event(content=f"/retry {original_id}"))
+        gateway.handle_event(make_event(content=f"!retry {original_id}"))
 
     assert "仍在进行中" in mock_reply.call_args[0][1]
     assert len(gateway.list_recent_jobs("ou_user1")) == 1
@@ -348,8 +352,8 @@ def test_job_completion_includes_next_actions_for_failure():
     text = gateway.format_job_completion(job_id)
 
     assert "下一步建议" in text
-    assert f"/retry {job_id}" in text
-    assert f"/logs {job_id}" in text
+    assert f"!retry {job_id}" in text
+    assert f"!logs {job_id}" in text
 
 
 def test_plan_timeout_completion_suggests_smaller_goal():
@@ -367,8 +371,8 @@ def test_plan_timeout_completion_suggests_smaller_goal():
 
     text = gateway.format_job_completion(job_id)
 
-    assert "/plan <更具体目标>" in text
-    assert f"/retry {job_id}" in text
+    assert "!plan <更具体目标>" in text
+    assert f"!retry {job_id}" in text
 
 
 def test_job_completion_includes_plan_followup():
@@ -387,7 +391,7 @@ def test_job_completion_includes_plan_followup():
     text = gateway.format_job_completion(job_id)
 
     assert "执行计划" in text
-    assert "/run <下一步任务>" in text
+    assert "直接发送下一步任务" in text
 
 
 def test_doctor_command_reports_control_plane_health():
@@ -398,7 +402,7 @@ def test_doctor_command_reports_control_plane_health():
          patch("gateway.lark_event_bus_health", return_value=(True, "consumer pid=1 received=0 dropped=0")), \
          patch("gateway.claude_cli_health", return_value=(True, "claude 1.0")), \
          patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(make_event(content="/doctor"))
+        gateway.handle_event(make_event(content="!doctor"))
 
     text = mock_reply.call_args[0][1]
     assert "Gateway Doctor" in text
@@ -448,16 +452,39 @@ def test_watchdog_check_once_requests_restart_on_unhealthy_bus():
     assert restarts == ["event bus unhealthy: no consumer"]
 
 
-def test_plan_command_queues_plan_job():
+def test_slash_plan_is_forwarded_to_claude_code():
     import gateway
 
     with patch("gateway.send_reply") as mock_reply:
         gateway.handle_event(make_event(content="/plan inspect router"))
 
     job = gateway.list_recent_jobs("ou_user1", 1)[0]
+    assert job["job_type"] == "claude"
+    assert job["prompt"] == "/plan inspect router"
+    assert "已创建任务" in mock_reply.call_args[0][1]
+
+
+def test_bang_plan_queues_gateway_quick_plan_job():
+    import gateway
+
+    with patch("gateway.send_reply") as mock_reply:
+        gateway.handle_event(make_event(content="!plan inspect router"))
+
+    job = gateway.list_recent_jobs("ou_user1", 1)[0]
     assert job["job_type"] == "plan"
     assert job["prompt"] == "inspect router"
     assert "已创建任务" in mock_reply.call_args[0][1]
+
+
+def test_slash_insights_is_forwarded_to_claude_code():
+    import gateway
+
+    with patch("gateway.send_reply"):
+        gateway.handle_event(make_event(content="/insights"))
+
+    job = gateway.list_recent_jobs("ou_user1", 1)[0]
+    assert job["job_type"] == "claude"
+    assert job["prompt"] == "/insights"
 
 
 def test_plan_job_uses_restricted_claude_flags():

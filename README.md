@@ -90,9 +90,18 @@ Open Feishu on your phone, find your bot, and send a message:
 You: list all TODO comments in the Go files
 Bot: Created job #1 in project `app`
 
-You: /status 1
+You: !status 1
 Bot: Job #1 is running...
+
+You: /plan
+Bot: Created job #2 in project `app`
 ```
+
+Interaction model:
+
+- Plain text goes to Claude Code.
+- `/xxx` goes to Claude Code unchanged, so native Claude Code commands such as `/plan` and `/insights` work from Feishu.
+- `!xxx` is reserved for gateway control commands.
 
 ## Configuration
 
@@ -103,41 +112,37 @@ Bot: Job #1 is running...
 | `CLAUDE_WORKING_DIR` | Claude Code working directory | Current directory |
 | `CLAUDE_MAX_TURNS` | Max agentic turns per request | 10 |
 | `CLAUDE_TIMEOUT` | Timeout per request (seconds) | 300 |
-| `CLAUDE_PLAN_MAX_TURNS` | Max turns for `/plan` jobs | 1 |
-| `CLAUDE_PLAN_TIMEOUT` | Timeout for `/plan` jobs (seconds) | 120 |
-| `CLAUDE_PLAN_CONTEXT_MAX_CHARS` | Read-only context budget preloaded for `/plan` | 18000 |
+| `CLAUDE_PLAN_MAX_TURNS` | Max turns for optional `!plan` quick-plan jobs | 1 |
+| `CLAUDE_PLAN_TIMEOUT` | Timeout for optional `!plan` quick-plan jobs (seconds) | 120 |
+| `CLAUDE_PLAN_CONTEXT_MAX_CHARS` | Read-only context budget preloaded for optional `!plan` | 18000 |
 | `LARK_GATEWAY_DB` | SQLite database path | `.lark_gateway/gateway.sqlite3` |
 | `LARK_GATEWAY_STATE_DIR` | State directory for DB and job logs | `.lark_gateway/` |
 | `LARK_GATEWAY_WATCHDOG_INTERVAL` | Health-check interval for worker and Feishu event consumer | 30 |
 | `LARK_GATEWAY_WATCHDOG_FAILURE_THRESHOLD` | Consecutive event bus failures before restarting the consumer | 2 |
 
-## Special Commands
+## Gateway Commands
 
 | Command | Description |
 |---------|-------------|
-| `/help` | Show available commands |
-| `/doctor` | Check gateway, Feishu event bus, worker, DB, projects, and Claude CLI health |
-| `/dashboard` | Show mobile control dashboard |
-| `/status` | Show gateway status and recent jobs |
-| `/status <id>` | Show one job |
-| `/projects` | List whitelisted projects |
-| `/project <name>` | Switch active project |
-| `/sessions` | List project sessions |
-| `/new-session <name>` | Create and activate a rolling-context session |
-| `/session <id\|name>` | Switch active session |
-| `/close-session` | Close current session |
-| `/run <prompt>` | Create a background Claude job |
-| `/new <prompt>` | Alias of `/run` for now |
-| `/plan <prompt>` | Ask Claude for a fast read-only implementation plan with gateway-preloaded context |
-| `/diff` | Show git status and diff stat |
-| `/test [command]` | Run auto-detected tests; custom command requires approval |
-| `/approvals` | List pending approvals |
-| `/approve <id>` | Approve a pending action |
-| `/reject <id>` | Reject a pending action |
-| `/cancel [id]` | Cancel a queued/running job |
-| `/retry <id>` | Clone and rerun a failed or cancelled core job |
-| `/logs <id>` | Show the tail of a job log |
-| `/morning` | Generate a morning remote-work report |
+| `!help` | Show available gateway commands and interaction rules |
+| `!dashboard` | Show mobile control dashboard |
+| `!status [id]` | Show gateway status or one job |
+| `!logs <id>` | Show the tail of a job log |
+| `!cancel [id]` | Cancel a queued/running job |
+| `!retry <id>` | Clone and rerun a failed or cancelled core job |
+| `!test [command]` | Run auto-detected tests; custom command requires approval |
+| `!doctor` | Check gateway, Feishu event bus, worker, DB, projects, and Claude CLI health |
+| `!sessions` | List project sessions |
+| `!new-session <name>` | Create and activate a Claude Code-backed session |
+| `!session <id\|name>` | Switch active session |
+| `!close-session` | Close current session |
+| `!diff` | Show git status and diff stat |
+| `!projects` | List whitelisted projects |
+| `!project <name>` | Switch active project |
+| `!approvals` | List pending approvals |
+| `!approve <id>` | Approve a pending action |
+| `!reject <id>` | Reject a pending action |
+| `!plan <prompt>` | Optional gateway quick-plan; native Claude Code `/plan` is sent with `/plan` |
 
 ## Security
 
@@ -147,13 +152,13 @@ Bot: Job #1 is running...
 - Event deduplication is persisted in SQLite to prevent duplicate execution after retries
 - Idempotent message replies prevent spam
 - Jobs, logs, active project, and event IDs survive gateway restarts
-- Custom shell test commands are approval-gated through `/approve` / `/reject`
+- Custom shell test commands are approval-gated through `!approve` / `!reject`
 - Runtime cancellation kills the process tree on Windows so wrapper commands cannot leave child processes behind
 
 ## Product Boundary
 
 The gateway intentionally does not implement its own commit, PR, CI, or code-review workflow.
-Use `/run` to ask Claude Code to follow the repository's native workflow, permissions, hooks, skills, MCP servers, GitHub CLI, or GitHub Actions.
+Send natural language or native Claude Code slash commands to ask Claude Code to follow the repository's native workflow, permissions, hooks, skills, MCP servers, GitHub CLI, or GitHub Actions.
 The gateway owns the mobile control plane: Feishu ingress, persistent jobs, approvals, logs, cancellation, project allowlists, and concise status reporting.
 
 ## FAQ

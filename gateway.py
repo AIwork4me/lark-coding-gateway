@@ -137,7 +137,7 @@ def _now() -> str:
 def _short(text: str, max_len: int = 3600) -> str:
     if len(text) <= max_len:
         return text
-    return text[:max_len] + "\n\n... (输出过长，已截断，可用 /logs 查看完整日志)"
+    return text[:max_len] + "\n\n... (输出过长，已截断，可用 !logs 查看完整日志)"
 
 
 def _compact_text(text: Any, max_len: int = 100) -> str:
@@ -1692,7 +1692,7 @@ def worker_loop() -> None:
         append_job_event(job_id, "info", "job running")
         send_reply(
             job["message_id"],
-            f"任务 #{job_id} 开始执行。\n项目：`{job['project_name']}`\n可发送 `/status {job_id}` 查看状态，或 `/cancel {job_id}` 取消。",
+            f"任务 #{job_id} 开始执行。\n项目：`{job['project_name']}`\n可发送 `!status {job_id}` 查看状态，或 `!cancel {job_id}` 取消。",
             idempotency_key=f"job-{job_id}-start",
         )
 
@@ -1941,13 +1941,15 @@ def retry_job(sender_id: str, message_id: str, original_job_id: int) -> tuple[in
         f"已重试任务 #{original_job_id}，创建新任务 #{job_id}。\n"
         f"项目：`{original['project_name']}`\n"
         f"类型：`{job_type}`\n\n"
-        f"发送 `/status {job_id}` 查看进度，`/cancel {job_id}` 取消。"
+        f"发送 `!status {job_id}` 查看进度，`!cancel {job_id}` 取消。"
     )
 
 
 # ── 命令路由 ──────────────────────────────────────────
 
 seen_events: set[str] = set()
+GATEWAY_PREFIXES = ("!", "！")
+GATEWAY_PREFIX = "!"
 
 
 def _parse_job_id(text: str) -> int | None:
@@ -1972,21 +1974,21 @@ def format_next_actions(row: sqlite3.Row) -> list[str]:
         detail = f"{row['result'] or ''}\n{row['error'] or ''}".lower()
         if job_type == "plan" and ("timeout" in detail or "超时" in detail):
             return [
-                "缩小目标：`/plan <更具体目标>`",
-                f"重试：`/retry {job_id}`",
-                f"看日志：`/logs {job_id}`",
-                "健康检查：`/doctor`",
+                "缩小目标：`!plan <更具体目标>`",
+                f"重试：`!retry {job_id}`",
+                f"看日志：`!logs {job_id}`",
+                "健康检查：`!doctor`",
             ]
-        return [f"重试：`/retry {job_id}`", f"看日志：`/logs {job_id}`", "健康检查：`/doctor`"]
+        return [f"重试：`!retry {job_id}`", f"看日志：`!logs {job_id}`", "健康检查：`!doctor`"]
     if status == "cancelled":
-        return [f"重试：`/retry {job_id}`", "回工作台：`/dashboard`"]
+        return [f"重试：`!retry {job_id}`", "回工作台：`!dashboard`"]
     if status == "succeeded" and job_type == "plan":
-        return ["执行计划：`/run <下一步任务>`", "看工作区：`/diff`"]
+        return ["执行计划：直接发送下一步任务", "看工作区：`!diff`"]
     if status == "succeeded" and job_type == "test":
-        return ["看改动：`/diff`", "回工作台：`/dashboard`"]
+        return ["看改动：`!diff`", "回工作台：`!dashboard`"]
     if status == "succeeded":
-        return ["看改动：`/diff`", "跑测试：`/test`", "回工作台：`/dashboard`"]
-    return [f"查看状态：`/status {job_id}`", f"取消：`/cancel {job_id}`"]
+        return ["看改动：`!diff`", "跑测试：`!test`", "回工作台：`!dashboard`"]
+    return [f"查看状态：`!status {job_id}`", f"取消：`!cancel {job_id}`"]
 
 
 def format_job_completion(job_id: int) -> str:
@@ -2000,7 +2002,7 @@ def format_job_completion(job_id: int) -> str:
         "",
         _short(result),
         "",
-        f"完整日志：`/logs {job_id}`",
+        f"完整日志：`!logs {job_id}`",
     ]
     actions = format_next_actions(row)
     if actions:
@@ -2063,7 +2065,7 @@ def format_projects(sender_id: str) -> str:
         mark = "*" if name == active else " "
         lines.append(f"{mark} `{name}` - `{_display_path(path)}`")
     lines.append("")
-    lines.append("使用 `/project <name>` 切换。")
+    lines.append("使用 `!project <name>` 切换。")
     return "\n".join(lines)
 
 
@@ -2073,7 +2075,7 @@ def format_sessions(sender_id: str) -> str:
     sessions = list_sessions(sender_id, project_name, limit=10)
     lines = [f"项目 `{project_name}` 的会话："]
     if not sessions:
-        lines.append("暂无会话。使用 `/new-session <name>` 创建。")
+        lines.append("暂无会话。使用 `!new-session <name>` 创建。")
         return "\n".join(lines)
     for session in sessions:
         mark = "[active]" if active and active["id"] == session["id"] else "[ ]"
@@ -2083,7 +2085,7 @@ def format_sessions(sender_id: str) -> str:
             f"claude={claude_state} updated={session['updated_at']}"
         )
     lines.append("")
-    lines.append("使用 `/session <id|name>` 切换，`/close-session` 关闭当前会话。")
+    lines.append("使用 `!session <id|name>` 切换，`!close-session` 关闭当前会话。")
     return "\n".join(lines)
 
 
@@ -2103,7 +2105,7 @@ def format_approval(approval_id: int) -> str:
         lines.append(f"command：`{' '.join(payload.get('command', []))}`")
     else:
         lines.append(json.dumps(payload, ensure_ascii=False, indent=2))
-    lines.extend(["", f"批准：`/approve {approval_id}`", f"拒绝：`/reject {approval_id}`"])
+    lines.extend(["", f"批准：`!approve {approval_id}`", f"拒绝：`!reject {approval_id}`"])
     return "\n".join(lines)
 
 
@@ -2120,16 +2122,16 @@ def format_dashboard(sender_id: str) -> str:
 
     recommendations: list[str] = []
     if approvals:
-        recommendations.append("处理审批：`/approvals`")
+        recommendations.append("处理审批：`!approvals`")
     if active_jobs:
-        recommendations.append(f"查看任务：`/status {active_jobs[0]['id']}`")
+        recommendations.append(f"查看任务：`!status {active_jobs[0]['id']}`")
     if failed_jobs:
-        recommendations.append(f"重试失败：`/retry {failed_jobs[0]['id']}`")
+        recommendations.append(f"重试失败：`!retry {failed_jobs[0]['id']}`")
     if dirty_count:
-        recommendations.append("查看改动：`/diff`")
-        recommendations.append("验证改动：`/test`")
+        recommendations.append("查看改动：`!diff`")
+        recommendations.append("验证改动：`!test`")
     if not recommendations:
-        recommendations.append("规划下一步：`/plan <目标>`")
+        recommendations.append("直接发送下一步任务，或用 `!plan <目标>` 快速规划")
 
     lines = [
         "Mobile Coding Dashboard",
@@ -2155,7 +2157,7 @@ def format_dashboard(sender_id: str) -> str:
         lines.append("无")
     lines.extend(["", "建议下一步："])
     lines.extend(recommendations[:4])
-    lines.extend(["", "快捷命令：`/doctor` `/diff` `/test` `/retry <id>` `/morning`"])
+    lines.extend(["", "快捷命令：`!doctor` `!diff` `!test` `!retry <id>` `!sessions`"])
     return "\n".join(lines)
 
 
@@ -2260,34 +2262,34 @@ def format_morning_report(sender_id: str) -> str:
             lines.append(f"{row['ts']} `{row['action']}` {_compact_text(row['detail'], 120)}".strip())
     else:
         lines.append("无")
-    lines.extend(["", "建议明早手机验收：`/dashboard`、`/diff`、`/test`、`/sessions`。"])
+    lines.extend(["", "建议明早手机验收：`!dashboard`、`!diff`、`!test`、`!sessions`。"])
     return "\n".join(lines)
 
 
 def format_help() -> str:
     return "\n".join([
-        "可用命令：",
-        "`/doctor` 健康检查与自愈状态",
-        "`/dashboard` 手机工作台",
-        "`/status` 查看网关与最近任务",
-        "`/status <id>` 查看指定任务",
-        "`/projects` 查看项目白名单",
-        "`/project <name>` 切换当前项目",
-        "`/sessions` 查看会话",
-        "`/new-session <name>` 创建并切换会话",
-        "`/session <id|name>` 切换会话",
-        "`/close-session` 关闭当前会话",
-        "`/run <prompt>` 创建任务",
-        "`/plan <prompt>` 只读规划任务",
-        "`/diff` 查看 git diff 摘要",
-        "`/test [command]` 运行测试；自定义命令需审批",
-        "`/approve <id>` / `/reject <id>` 处理审批",
-        "`/cancel [id]` 取消任务",
-        "`/retry <id>` 重试失败或已取消任务",
-        "`/logs <id>` 查看任务日志尾部",
-        "`/morning` 生成晨间开发报告",
+        "交互规则：",
+        "直接发送自然语言需求 -> 交给 Claude Code",
+        "`/xxx` -> 原样交给 Claude Code（例如 `/plan`、`/insights`）",
+        "`!xxx` -> 网关控制命令",
         "",
-        "直接发送需求也会创建后台任务。",
+        "常用网关命令：",
+        "`!dashboard` 手机工作台",
+        "`!status [id]` 查看网关或任务状态",
+        "`!logs <id>` 查看任务日志尾部",
+        "`!cancel [id]` 取消任务",
+        "`!retry <id>` 重试失败或已取消任务",
+        "`!test [command]` 运行测试；自定义命令需审批",
+        "`!doctor` 健康检查与自愈状态",
+        "`!sessions` 查看会话",
+        "`!new-session <name>` 创建并切换会话",
+        "`!session <id|name>` 切换会话",
+        "`!close-session` 关闭当前会话",
+        "`!diff` 查看 git diff 摘要",
+        "`!projects` / `!project <name>` 查看或切换项目白名单",
+        "`!approve <id>` / `!reject <id>` 处理审批",
+        "",
+        "可选：`!plan <目标>` 是网关快速只读规划；Claude Code 原生 `/plan` 请直接发送 `/plan`。",
     ])
 
 
@@ -2320,7 +2322,7 @@ def enqueue_prompt(
         f"项目：`{project_name}`\n"
         f"类型：`{job_type}`\n"
         f"状态：`queued`{session_note}\n\n"
-        f"发送 `/status {job_id}` 查看进度，`/cancel {job_id}` 取消。"
+        f"发送 `!status {job_id}` 查看进度，`!cancel {job_id}` 取消。"
         f"{worker_note}"
     )
 
@@ -2370,12 +2372,12 @@ def approve_request(sender_id: str, message_id: str, approval_id: int) -> tuple[
         )
     else:
         update_approval(approval_id, "rejected", "unsupported approval action")
-        return None, f"审批 #{approval_id} 的动作 `{action}` 已不属于网关核心能力，请改用 `/run` 让 Claude Code 按项目原生流程处理。"
+        return None, f"审批 #{approval_id} 的动作 `{action}` 已不属于网关核心能力，请直接发送自然语言需求，让 Claude Code 按项目原生流程处理。"
 
     update_approval(approval_id, "approved", f"created job #{job_id}")
     append_job_event(job_id, "info", f"created from approval #{approval_id}")
     log_audit(sender_id, "approval.approve", project_name, "approval", approval_id, f"job #{job_id}")
-    return job_id, f"已批准审批 #{approval_id}，创建任务 #{job_id}。\n发送 `/status {job_id}` 查看进度。"
+    return job_id, f"已批准审批 #{approval_id}，创建任务 #{job_id}。\n发送 `!status {job_id}` 查看进度。"
 
 
 def reject_request(sender_id: str, approval_id: int) -> str:
@@ -2393,36 +2395,37 @@ def reject_request(sender_id: str, approval_id: int) -> str:
 
 def handle_command(sender_id: str, message_id: str, text: str) -> bool:
     stripped = text.strip()
-    if not stripped.startswith("/"):
+    if not stripped.startswith(GATEWAY_PREFIXES):
         return False
 
-    parts = stripped.split(maxsplit=1)
+    parts = stripped[1:].split(maxsplit=1)
     command = parts[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
+    display_command = f"{GATEWAY_PREFIX}{command}"
 
-    if command in {"/help", "/h"}:
+    if command in {"help", "h"}:
         send_reply(message_id, format_help(), idempotency_key=f"cmd-help-{message_id}")
         return True
 
-    if command == "/doctor":
+    if command == "doctor":
         send_reply(message_id, format_doctor(sender_id), idempotency_key=f"cmd-doctor-{message_id}")
         return True
 
-    if command in {"/dashboard", "/dash"}:
+    if command in {"dashboard", "dash"}:
         send_reply(message_id, format_dashboard(sender_id), idempotency_key=f"cmd-dashboard-{message_id}")
         return True
 
-    if command == "/status":
+    if command == "status":
         job_id = _parse_job_id(arg)
         text_out = format_job_detail(job_id) if job_id is not None else format_status(sender_id)
         send_reply(message_id, text_out, idempotency_key=f"cmd-status-{message_id}")
         return True
 
-    if command == "/projects":
+    if command == "projects":
         send_reply(message_id, format_projects(sender_id), idempotency_key=f"cmd-projects-{message_id}")
         return True
 
-    if command == "/project":
+    if command == "project":
         if not arg:
             send_reply(message_id, format_projects(sender_id), idempotency_key=f"cmd-project-{message_id}")
             return True
@@ -2440,13 +2443,13 @@ def handle_command(sender_id: str, message_id: str, text: str) -> bool:
         )
         return True
 
-    if command == "/sessions":
+    if command == "sessions":
         send_reply(message_id, format_sessions(sender_id), idempotency_key=f"cmd-sessions-{message_id}")
         return True
 
-    if command == "/new-session":
+    if command == "new-session":
         if not arg:
-            send_reply(message_id, "请指定会话名，例如：`/new-session fix-login`。", idempotency_key=f"cmd-new-session-help-{message_id}")
+            send_reply(message_id, "请指定会话名，例如：`!new-session fix-login`。", idempotency_key=f"cmd-new-session-help-{message_id}")
             return True
         project_name, _ = get_active_project(sender_id)
         session_id = create_session(sender_id, project_name, arg)
@@ -2458,7 +2461,7 @@ def handle_command(sender_id: str, message_id: str, text: str) -> bool:
         )
         return True
 
-    if command == "/session":
+    if command == "session":
         project_name, _ = get_active_project(sender_id)
         if not arg:
             send_reply(message_id, format_sessions(sender_id), idempotency_key=f"cmd-session-list-{message_id}")
@@ -2471,7 +2474,7 @@ def handle_command(sender_id: str, message_id: str, text: str) -> bool:
         send_reply(message_id, f"已切换到会话 #{session['id']} `{session['name']}`。", idempotency_key=f"cmd-session-set-{message_id}")
         return True
 
-    if command == "/close-session":
+    if command == "close-session":
         session = close_active_session(sender_id)
         if not session:
             send_reply(message_id, "当前没有活动会话。", idempotency_key=f"cmd-close-session-none-{message_id}")
@@ -2479,17 +2482,17 @@ def handle_command(sender_id: str, message_id: str, text: str) -> bool:
             send_reply(message_id, f"已关闭会话 #{session['id']} `{session['name']}`。", idempotency_key=f"cmd-close-session-{message_id}")
         return True
 
-    if command in {"/run", "/new"}:
+    if command in {"run", "new"}:
         if not arg:
-            send_reply(message_id, "请在命令后写任务内容，例如：`/run 修复登录超时问题`。")
+            send_reply(message_id, "直接发送任务内容即可交给 Claude Code，例如：`修复登录超时问题`。")
             return True
         job_id, reply_text = enqueue_prompt(sender_id, message_id, arg)
         send_enqueued_reply(message_id, job_id, reply_text, idempotency_key=f"job-create-{message_id}")
         return True
 
-    if command == "/plan":
+    if command == "plan":
         if not arg:
-            send_reply(message_id, "请在命令后写规划目标，例如：`/plan 重构认证模块`。")
+            send_reply(message_id, "请在命令后写快速规划目标，例如：`!plan 重构认证模块`。Claude Code 原生 `/plan` 请直接发送 `/plan`。")
             return True
         job_id, reply_text = enqueue_prompt(sender_id, message_id, arg, job_type="plan")
         send_enqueued_reply(
@@ -2500,13 +2503,13 @@ def handle_command(sender_id: str, message_id: str, text: str) -> bool:
         )
         return True
 
-    if command == "/diff":
+    if command == "diff":
         project_name, project_path = get_active_project(sender_id)
         log_audit(sender_id, "git.diff", project_name, detail="readonly")
         send_reply(message_id, git_diff_summary(project_path), idempotency_key=f"cmd-diff-{message_id}")
         return True
 
-    if command == "/test":
+    if command == "test":
         project_name, project_path = get_active_project(sender_id)
         if arg:
             custom_command = parse_command_arg(arg)
@@ -2521,7 +2524,7 @@ def handle_command(sender_id: str, message_id: str, text: str) -> bool:
             return True
         command_args = detect_test_command(project_path)
         if not command_args:
-            send_reply(message_id, "未能自动识别测试命令。可使用 `/test <command>` 发起自定义测试审批。", idempotency_key=f"cmd-test-missing-{message_id}")
+            send_reply(message_id, "未能自动识别测试命令。可使用 `!test <command>` 发起自定义测试审批。", idempotency_key=f"cmd-test-missing-{message_id}")
             return True
         job_id, reply_text = enqueue_prompt(
             sender_id,
@@ -2538,7 +2541,7 @@ def handle_command(sender_id: str, message_id: str, text: str) -> bool:
         )
         return True
 
-    if command == "/approvals":
+    if command == "approvals":
         approvals = list_pending_approvals(sender_id)
         if not approvals:
             send_reply(message_id, "当前没有待审批项。", idempotency_key=f"cmd-approvals-empty-{message_id}")
@@ -2547,13 +2550,13 @@ def handle_command(sender_id: str, message_id: str, text: str) -> bool:
                 message_id,
                 "\n\n".join(format_approval(int(row["id"])) for row in approvals),
                 idempotency_key=f"cmd-approvals-{message_id}",
-            )
+        )
         return True
 
-    if command == "/approve":
+    if command == "approve":
         approval_id = _parse_job_id(arg)
         if approval_id is None:
-            send_reply(message_id, "请指定审批 id，例如：`/approve 3`。", idempotency_key=f"cmd-approve-help-{message_id}")
+            send_reply(message_id, "请指定审批 id，例如：`!approve 3`。", idempotency_key=f"cmd-approve-help-{message_id}")
             return True
         job_id, reply_text = approve_request(sender_id, message_id, approval_id)
         if job_id is None:
@@ -2562,19 +2565,19 @@ def handle_command(sender_id: str, message_id: str, text: str) -> bool:
             send_enqueued_reply(message_id, job_id, reply_text, idempotency_key=f"cmd-approve-{message_id}")
         return True
 
-    if command == "/reject":
+    if command == "reject":
         approval_id = _parse_job_id(arg)
         if approval_id is None:
-            send_reply(message_id, "请指定审批 id，例如：`/reject 3`。", idempotency_key=f"cmd-reject-help-{message_id}")
+            send_reply(message_id, "请指定审批 id，例如：`!reject 3`。", idempotency_key=f"cmd-reject-help-{message_id}")
             return True
         send_reply(message_id, reject_request(sender_id, approval_id), idempotency_key=f"cmd-reject-{message_id}")
         return True
 
-    if command == "/morning":
+    if command == "morning":
         send_reply(message_id, format_morning_report(sender_id), idempotency_key=f"cmd-morning-{message_id}")
         return True
 
-    if command == "/cancel":
+    if command == "cancel":
         job_id = _parse_job_id(arg) if arg else latest_active_job_id(sender_id)
         if job_id is None:
             send_reply(message_id, "没有可取消的运行中或排队任务。", idempotency_key=f"cmd-cancel-none-{message_id}")
@@ -2582,10 +2585,10 @@ def handle_command(sender_id: str, message_id: str, text: str) -> bool:
         send_reply(message_id, cancel_job(job_id, sender_id), idempotency_key=f"cmd-cancel-{message_id}")
         return True
 
-    if command == "/retry":
+    if command == "retry":
         job_id = _parse_job_id(arg)
         if job_id is None:
-            send_reply(message_id, "请指定任务 id，例如：`/retry 42`。", idempotency_key=f"cmd-retry-help-{message_id}")
+            send_reply(message_id, "请指定任务 id，例如：`!retry 42`。", idempotency_key=f"cmd-retry-help-{message_id}")
             return True
         new_job_id, reply_text = retry_job(sender_id, message_id, job_id)
         if new_job_id is None:
@@ -2594,10 +2597,10 @@ def handle_command(sender_id: str, message_id: str, text: str) -> bool:
             send_enqueued_reply(message_id, new_job_id, reply_text, idempotency_key=f"cmd-retry-{message_id}")
         return True
 
-    if command == "/logs":
+    if command == "logs":
         job_id = _parse_job_id(arg)
         if job_id is None:
-            send_reply(message_id, "请指定任务 id，例如：`/logs 42`。", idempotency_key=f"cmd-logs-help-{message_id}")
+            send_reply(message_id, "请指定任务 id，例如：`!logs 42`。", idempotency_key=f"cmd-logs-help-{message_id}")
             return True
         send_reply(
             message_id,
@@ -2606,7 +2609,11 @@ def handle_command(sender_id: str, message_id: str, text: str) -> bool:
         )
         return True
 
-    send_reply(message_id, f"未知命令 `{command}`。\n\n{format_help()}", idempotency_key=f"cmd-unknown-{message_id}")
+    send_reply(
+        message_id,
+        f"未知网关命令 `{display_command}`。\n\n普通需求请直接发送；Claude Code 原生命令请用 `/...`。\n\n{format_help()}",
+        idempotency_key=f"cmd-unknown-{message_id}",
+    )
     return True
 
 
