@@ -9,7 +9,6 @@ import json
 import logging
 import os
 import hashlib
-import ast
 import re
 import shutil
 import signal
@@ -18,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -46,11 +46,8 @@ ALLOWED_SENDERS: list[str] = [
     if item.strip()
 ]
 WORKING_DIR: str = os.environ.get("CLAUDE_WORKING_DIR", str(Path.cwd()))
-MAX_TURNS: int = int(os.environ.get("CLAUDE_MAX_TURNS", "10"))
+MAX_TURNS: int = int(os.environ.get("CLAUDE_MAX_TURNS", "20"))
 TIMEOUT: int = int(os.environ.get("CLAUDE_TIMEOUT", "300"))
-PLAN_MAX_TURNS: int = int(os.environ.get("CLAUDE_PLAN_MAX_TURNS", "1"))
-PLAN_TIMEOUT: int = int(os.environ.get("CLAUDE_PLAN_TIMEOUT", "120"))
-PLAN_CONTEXT_MAX_CHARS: int = int(os.environ.get("CLAUDE_PLAN_CONTEXT_MAX_CHARS", "18000"))
 WORKER_POLL_INTERVAL: float = float(os.environ.get("LARK_GATEWAY_WORKER_POLL", "0.5"))
 WATCHDOG_INTERVAL: float = float(os.environ.get("LARK_GATEWAY_WATCHDOG_INTERVAL", "30"))
 WATCHDOG_FAILURE_THRESHOLD: int = int(os.environ.get("LARK_GATEWAY_WATCHDOG_FAILURE_THRESHOLD", "2"))
@@ -64,6 +61,22 @@ def _split_env_values(raw: str) -> list[str]:
         if chunk:
             parts.append(chunk)
     return parts
+
+
+def _default_fresh_lookup_cwd() -> str:
+    try:
+        return str(Path.home())
+    except RuntimeError:
+        return WORKING_DIR
+
+
+@dataclass(frozen=True)
+class PromptPolicy:
+    fresh_lookup: bool
+    use_session: bool
+    run_cwd: str
+    append_system_prompt: str | None
+    persist_claude_session: bool
 
 
 CLAUDE_ALLOWED_TOOLS: list[str] = _split_env_values(os.environ.get("CLAUDE_ALLOWED_TOOLS", ""))
@@ -137,6 +150,8 @@ def _decode_bytes(data: bytes | str | None) -> str:
         return ""
     if isinstance(data, str):
         return data
+    if not isinstance(data, bytes):
+        return str(data)
     for enc in ("utf-8", "gbk", "cp936"):
         try:
             return data.decode(enc)
@@ -153,6 +168,10 @@ def _short(text: str, max_len: int = 3600) -> str:
     if len(text) <= max_len:
         return text
     return text[:max_len] + "\n\n... (输出过长，已截断，可用 !logs 查看完整日志)"
+
+
+def expose_markdown_link_urls(text: str) -> str:
+    return re.sub(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)", lambda match: match.group(2), text)
 
 
 def _compact_text(text: Any, max_len: int = 100) -> str:
@@ -260,7 +279,6 @@ def init_db(recover_running: bool = False) -> None:
                 job_type TEXT NOT NULL DEFAULT 'claude',
                 prompt TEXT NOT NULL,
                 command TEXT,
-                approval_id INTEGER,
                 status TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 started_at TEXT,
@@ -268,7 +286,8 @@ def init_db(recover_running: bool = False) -> None:
                 result TEXT,
                 error TEXT,
                 log_path TEXT,
-                retry_of_job_id INTEGER
+                retry_of_job_id INTEGER,
+                notification_mode TEXT NOT NULL DEFAULT 'verbose'
             );
 
             CREATE TABLE IF NOT EXISTS job_events (
@@ -295,19 +314,6 @@ def init_db(recover_running: bool = False) -> None:
                 updated_at TEXT NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS approvals (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                sender_id TEXT NOT NULL,
-                message_id TEXT NOT NULL,
-                project_name TEXT NOT NULL,
-                action TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                status TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                decided_at TEXT,
-                result TEXT
-            );
-
             CREATE TABLE IF NOT EXISTS audit_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts TEXT NOT NULL,
@@ -324,8 +330,8 @@ def init_db(recover_running: bool = False) -> None:
         _ensure_column(conn, "jobs", "session_id", "INTEGER")
         _ensure_column(conn, "jobs", "job_type", "TEXT NOT NULL DEFAULT 'claude'")
         _ensure_column(conn, "jobs", "command", "TEXT")
-        _ensure_column(conn, "jobs", "approval_id", "INTEGER")
         _ensure_column(conn, "jobs", "retry_of_job_id", "INTEGER")
+        _ensure_column(conn, "jobs", "notification_mode", "TEXT NOT NULL DEFAULT 'verbose'")
         _ensure_column(conn, "sessions", "claude_session_id", "TEXT")
         for name, path in PROJECTS.items():
             conn.execute(
@@ -494,9 +500,7 @@ def get_session(session_id: int) -> sqlite3.Row | None:
         return conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
 
 
-def set_session_claude_session_id(session_id: int, claude_session_id: str) -> None:
-    if not claude_session_id:
-        return
+def set_session_claude_session_id(session_id: int, claude_session_id: str | None) -> None:
     init_db()
     with _db_lock, _connect() as conn:
         conn.execute(
@@ -592,6 +596,102 @@ def close_active_session(sender_id: str) -> sqlite3.Row | None:
     return session
 
 
+TRANSIENT_MEMORY_MARKERS = (
+    "网络搜索权限未开启",
+    "搜索没有返回有效",
+    "搜索未返回有效",
+    "无法查询实时",
+    "无法访问网络",
+    "permission_denials",
+    "permission denied",
+    "not allowed",
+    "tool_use_denied",
+    "Claude Code 执行出错",
+    "Claude Code 启动失败",
+    "Claude Code 输入失败",
+    "执行超时",
+    "任务 #",
+    "已取消",
+)
+
+FRESH_LOOKUP_MARKERS = (
+    "天气",
+    "气温",
+    "实时",
+    "新闻",
+    "搜索",
+    "查一下",
+    "查询",
+    "股价",
+    "汇率",
+    "weather",
+    "forecast",
+    "news",
+    "search",
+    "lookup",
+    "stock price",
+    "exchange rate",
+)
+
+CONTINUATION_MARKERS = (
+    "继续",
+    "接着",
+    "刚才",
+    "上次",
+    "上一",
+    "这个",
+    "那个",
+    "它",
+    "修复",
+    "实现",
+    "修改",
+    "代码",
+    "文件",
+    "测试",
+    "项目",
+    "仓库",
+    "commit",
+    "pr",
+    "issue",
+    "continue",
+    "fix",
+    "implement",
+    "change",
+    "code",
+    "file",
+    "test",
+    "repo",
+)
+
+
+def _contains_any(text: str, markers: tuple[str, ...]) -> bool:
+    lowered = text.lower()
+    return any(marker.lower() in lowered for marker in markers)
+
+
+def is_transient_result(text: str) -> bool:
+    return _contains_any(text or "", TRANSIENT_MEMORY_MARKERS)
+
+
+def sanitize_session_summary(summary: str) -> str:
+    kept = [
+        line
+        for line in (summary or "").splitlines()
+        if line.strip() and not is_transient_result(line)
+    ]
+    return "\n".join(kept)
+
+
+def is_fresh_lookup_prompt(prompt: str) -> bool:
+    text = (prompt or "").strip()
+    if not text or text.startswith("/"):
+        return False
+    lowered = text.lower()
+    if "天气" in text or "weather" in lowered or "forecast" in lowered:
+        return True
+    return _contains_any(text, FRESH_LOOKUP_MARKERS) and not _contains_any(text, CONTINUATION_MARKERS)
+
+
 def update_session_from_job(job_id: int, result: str) -> None:
     job = get_job(job_id)
     if not job or not job["session_id"]:
@@ -599,8 +699,20 @@ def update_session_from_job(job_id: int, result: str) -> None:
     session = get_session(int(job["session_id"]))
     if not session:
         return
+    summary = sanitize_session_summary(session["summary"])
+    if is_transient_result(result):
+        append_job_event(job_id, "info", "skipped transient result in session memory")
+        if summary != (session["summary"] or ""):
+            init_db()
+            with _db_lock, _connect() as conn:
+                conn.execute(
+                    "UPDATE sessions SET summary = ?, updated_at = ? WHERE id = ?",
+                    (summary, _now(), session["id"]),
+                )
+                conn.commit()
+        return
     entry = f"- #{job_id} {job['prompt'][:160]} => {result[:360].replace(chr(10), ' ')}"
-    summary = (session["summary"] + "\n" + entry).strip()
+    summary = (summary + "\n" + entry).strip()
     if len(summary) > 5000:
         summary = summary[-5000:]
     init_db()
@@ -608,70 +720,6 @@ def update_session_from_job(job_id: int, result: str) -> None:
         conn.execute(
             "UPDATE sessions SET summary = ?, updated_at = ? WHERE id = ?",
             (summary, _now(), session["id"]),
-        )
-        conn.commit()
-
-
-def create_approval(
-    sender_id: str,
-    message_id: str,
-    project_name: str,
-    action: str,
-    payload: dict[str, Any],
-) -> int:
-    init_db()
-    with _db_lock, _connect() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO approvals(sender_id, message_id, project_name, action, payload_json, status, created_at)
-            VALUES (?, ?, ?, ?, ?, 'pending', ?)
-            """,
-            (sender_id, message_id, project_name, action, json.dumps(payload, ensure_ascii=False), _now()),
-        )
-        approval_id = int(cur.lastrowid)
-        conn.commit()
-    log_audit(sender_id, "approval.create", project_name, "approval", approval_id, action)
-    return approval_id
-
-
-def get_approval(approval_id: int) -> sqlite3.Row | None:
-    init_db()
-    with _db_lock, _connect() as conn:
-        return conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
-
-
-def list_pending_approvals(sender_id: str | None = None, limit: int = 10) -> list[sqlite3.Row]:
-    init_db()
-    with _db_lock, _connect() as conn:
-        if sender_id:
-            return list(
-                conn.execute(
-                    """
-                    SELECT * FROM approvals
-                    WHERE sender_id = ? AND status = 'pending'
-                    ORDER BY id DESC LIMIT ?
-                    """,
-                    (sender_id, limit),
-                )
-            )
-        return list(
-            conn.execute(
-                "SELECT * FROM approvals WHERE status = 'pending' ORDER BY id DESC LIMIT ?",
-                (limit,),
-            )
-        )
-
-
-def update_approval(approval_id: int, status: str, result: str | None = None) -> None:
-    init_db()
-    with _db_lock, _connect() as conn:
-        conn.execute(
-            """
-            UPDATE approvals
-            SET status = ?, decided_at = ?, result = ?
-            WHERE id = ?
-            """,
-            (status, _now(), result, approval_id),
         )
         conn.commit()
 
@@ -716,21 +764,23 @@ def create_job(
     job_type: str = "claude",
     command: Any | None = None,
     session_id: int | None = None,
-    approval_id: int | None = None,
     retry_of_job_id: int | None = None,
     status: str = "queued",
+    notification_mode: str = "verbose",
 ) -> int:
     init_db()
     if status not in {"created", "queued"}:
         raise ValueError(f"unsupported initial job status: {status}")
+    if notification_mode not in {"verbose", "quiet"}:
+        raise ValueError(f"unsupported notification mode: {notification_mode}")
     command_json = json.dumps(command, ensure_ascii=False) if command else None
     with _db_lock, _connect() as conn:
         cur = conn.execute(
             """
             INSERT INTO jobs(
                 sender_id, message_id, project_name, project_path,
-                session_id, job_type, prompt, command, approval_id,
-                retry_of_job_id, status, created_at
+                session_id, job_type, prompt, command,
+                retry_of_job_id, status, created_at, notification_mode
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
@@ -743,10 +793,10 @@ def create_job(
                 job_type,
                 prompt,
                 command_json,
-                approval_id,
                 retry_of_job_id,
                 status,
                 _now(),
+                notification_mode,
             ),
         )
         job_id = int(cur.lastrowid)
@@ -851,7 +901,7 @@ def retry_chain_has_success(job_id: int, max_depth: int = 20) -> bool:
 
 
 def job_has_newer_equivalent_success(row: sqlite3.Row) -> bool:
-    target = normalize_plan_goal(row["prompt"])
+    target = (row["prompt"] or "").strip()
     if not target:
         return False
     init_db()
@@ -870,7 +920,7 @@ def job_has_newer_equivalent_success(row: sqlite3.Row) -> bool:
                 (row["sender_id"], row["project_name"], int(row["id"])),
             )
         )
-    return any(normalize_plan_goal(candidate["prompt"]) == target for candidate in candidates)
+    return any((candidate["prompt"] or "").strip() == target for candidate in candidates)
 
 
 def is_unresolved_failed_job(row: sqlite3.Row) -> bool:
@@ -1091,13 +1141,6 @@ def detect_test_command(project_path: str) -> list[str] | None:
     return None
 
 
-def parse_command_arg(arg: str) -> list[str]:
-    # Mobile commands are intentionally simple; custom shell features require approval later.
-    import shlex
-
-    return shlex.split(arg, posix=False)
-
-
 # ── lark-cli ─────────────────────────────────────────
 
 def _run_lark(args: list[str], input_text: str | None = None) -> subprocess.CompletedProcess:
@@ -1177,15 +1220,18 @@ def send_reply(
 def _parse_claude_output(returncode: int, stdout: bytes | str, stderr: bytes | str) -> str:
     stdout_text = _decode_bytes(stdout).strip()
     stderr_text = _decode_bytes(stderr).strip()
-    if returncode != 0:
-        return f"Claude Code 执行出错:\n```\n{stderr_text[-2000:]}\n```"
-
+    if not stdout_text and returncode != 0:
+        detail = stderr_text[-2000:] or f"exit code {returncode}"
+        return f"Claude Code 执行失败：{detail}"
     if not stdout_text:
         return "Claude Code 无输出"
 
     try:
         data = json.loads(stdout_text)
     except json.JSONDecodeError:
+        if returncode != 0:
+            detail = stderr_text[-2000:] or stdout_text[-2000:] or f"exit code {returncode}"
+            return f"Claude Code 执行失败：{detail}"
         return stdout_text[-4000:]
 
     if isinstance(data, list):
@@ -1200,6 +1246,22 @@ def _parse_claude_output(returncode: int, stdout: bytes | str, stderr: bytes | s
         return "\n".join(part for part in texts if part) if texts else stdout_text[-4000:]
 
     if isinstance(data, dict):
+        if returncode != 0 or data.get("is_error") or str(data.get("subtype", "")).startswith("error_"):
+            subtype = str(data.get("subtype") or data.get("terminal_reason") or f"exit {returncode}")
+            errors = data.get("errors")
+            detail = ""
+            if isinstance(errors, list):
+                detail = "; ".join(str(item) for item in errors if item)
+            elif errors:
+                detail = str(errors)
+            if not detail and data.get("result"):
+                detail = _stringify_content(data.get("result"))
+            if not detail and stderr_text:
+                detail = stderr_text[-2000:]
+            if subtype == "error_max_turns" or data.get("terminal_reason") == "max_turns":
+                detail = detail or f"Reached maximum number of turns ({MAX_TURNS})"
+                return f"Claude Code 达到最大轮数（{MAX_TURNS}），任务可能已部分执行但尚未完成。\n{detail}"
+            return f"Claude Code 执行失败（{subtype}）：{detail or '未返回错误详情'}"
         return _stringify_content(data.get("result", data))
 
     return str(data)
@@ -1223,11 +1285,80 @@ def extract_claude_session_id(stdout: bytes | str) -> str | None:
     return None
 
 
+def claude_output_is_error(stdout: bytes | str) -> bool:
+    stdout_text = _decode_bytes(stdout).strip()
+    if not stdout_text:
+        return False
+    try:
+        data = json.loads(stdout_text)
+    except json.JSONDecodeError:
+        return False
+    if isinstance(data, dict):
+        return bool(data.get("is_error") or str(data.get("subtype", "")).startswith("error_"))
+    if isinstance(data, list):
+        return any(
+            isinstance(item, dict)
+            and (item.get("is_error") or str(item.get("subtype", "")).startswith("error_"))
+            for item in data
+        )
+    return False
+
+
 def _extend_claude_runtime_flags(cmd: list[str]) -> None:
     if CLAUDE_MCP_CONFIGS:
         cmd.extend(["--mcp-config", *CLAUDE_MCP_CONFIGS])
     if CLAUDE_ALLOWED_TOOLS:
         cmd.extend(["--allowedTools", *CLAUDE_ALLOWED_TOOLS])
+
+
+def fresh_lookup_cwd(project_path: str) -> str:
+    neutral = Path(_default_fresh_lookup_cwd()).expanduser()
+    if neutral.exists() and neutral.is_dir():
+        return str(neutral)
+    return project_path
+
+
+def build_fresh_lookup_system_prompt() -> str:
+    today = datetime.now().astimezone().strftime("%Y年%m月%d日")
+    return "\n".join([
+        f"当前日期是 {today}。",
+        "你正在模拟用户直接在 Claude Code TUI 输入消息的体验；用户消息由飞书原文转发，不要改写或扩展用户意图。",
+        "当用户询问今天、实时、最新、天气、新闻、价格、汇率、赛程等当前信息时，像 Claude Code TUI 一样先尝试 Web Search。",
+        "天气优先引用官方日预报 URL；不要把历史气候、月度均值、历史记录、聚合资讯或预测市场页面当作今天实况。",
+        "回答保持简洁，Sources 列出可核验 URL。",
+    ])
+
+
+def is_native_slash_prompt(prompt: str) -> bool:
+    return (prompt or "").lstrip().startswith("/")
+
+
+def is_native_plan_prompt(prompt: str) -> bool:
+    return re.match(r"^/plan(?:\s|$)", (prompt or "").lstrip(), flags=re.IGNORECASE) is not None
+
+
+def native_plan_goal(prompt: str) -> str:
+    return re.sub(r"^/plan(?:\s+)?", "", (prompt or "").lstrip(), count=1, flags=re.IGNORECASE).strip()
+
+
+def build_prompt_policy(prompt: str, project_path: str, job_type: str = "claude") -> PromptPolicy:
+    normalized_type = job_type or "claude"
+    native_slash = normalized_type == "claude" and is_native_slash_prompt(prompt)
+    fresh_lookup = normalized_type == "claude" and not native_slash and is_fresh_lookup_prompt(prompt)
+    run_cwd = fresh_lookup_cwd(project_path) if fresh_lookup else project_path
+    return PromptPolicy(
+        fresh_lookup=fresh_lookup,
+        use_session=normalized_type == "claude" and not fresh_lookup,
+        run_cwd=run_cwd,
+        append_system_prompt=build_fresh_lookup_system_prompt() if fresh_lookup else None,
+        persist_claude_session=normalized_type == "claude" and not fresh_lookup,
+    )
+
+
+def can_resume_claude_session(policy: PromptPolicy, session: sqlite3.Row | None) -> bool:
+    if not session or not policy.use_session:
+        return False
+    return sanitize_session_summary(session["summary"]) == (session["summary"] or "")
 
 
 def call_claude(prompt: str, cwd: str | None = None) -> str:
@@ -1256,142 +1387,18 @@ def build_claude_prompt(job: sqlite3.Row) -> str:
     if not job["session_id"]:
         return prompt
     session = get_session(int(job["session_id"]))
-    if not session or not session["summary"].strip():
+    if not session:
+        return prompt
+    summary = sanitize_session_summary(session["summary"])
+    if not summary.strip():
         return prompt
     return (
         "你正在一个远程手机控制的 Claude Code 会话中继续工作。\n"
         f"会话：{session['name']} / 项目：{session['project_name']}\n"
         "以下是本会话的滚动摘要，请用它保持上下文，但仍以仓库真实代码为准：\n"
-        f"{session['summary']}\n\n"
+        f"{summary}\n\n"
         "用户本轮请求：\n"
         f"{prompt}"
-    )
-
-
-def _extract_file_mentions(prompt: str) -> list[str]:
-    pattern = r"(?<![\w./\\-])[\w./\\-]+\.(?:py|js|jsx|ts|tsx|md|go|rs|java|kt|rb|php|cs|cpp|c|h|hpp|yaml|yml|toml|json|sql|sh|ps1)"
-    seen: set[str] = set()
-    mentions: list[str] = []
-    for match in re.finditer(pattern, prompt, flags=re.IGNORECASE):
-        name = match.group(0).strip("`'\"，。；:：")
-        if name not in seen:
-            seen.add(name)
-            mentions.append(name)
-    return mentions[:3]
-
-
-def _safe_project_file(project_path: str, mention: str) -> Path | None:
-    root = Path(project_path).resolve()
-    candidate = (root / mention).resolve()
-    try:
-        candidate.relative_to(root)
-    except ValueError:
-        return None
-    if not candidate.is_file():
-        return None
-    return candidate
-
-
-def _python_outline(text: str) -> str:
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
-        return ""
-    lines = []
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            lines.append(f"L{node.lineno}: {node.__class__.__name__} {node.name}")
-    return "\n".join(lines[:80])
-
-
-def _plan_keywords(prompt: str) -> list[str]:
-    lowered = prompt.lower()
-    keywords = ["def handle_command", "if command", "format_help"] if any(
-        token in lowered for token in ("命令", "路由", "command", "route", "router")
-    ) else []
-    for token in ("session", "approval", "worker", "cancel", "diff", "test", "commit", "pr", "morning"):
-        if token in lowered:
-            keywords.append(token)
-    return list(dict.fromkeys(keywords))
-
-
-def _snippet_around_matches(lines: list[str], keywords: list[str], radius: int = 8, limit: int = 6) -> str:
-    ranges: list[tuple[int, int]] = []
-    lowered_keywords = [kw.lower() for kw in keywords if kw.strip()]
-    for idx, line in enumerate(lines):
-        lower = line.lower()
-        if any(keyword in lower for keyword in lowered_keywords):
-            start = max(0, idx - radius)
-            end = min(len(lines), idx + radius + 1)
-            if ranges and start <= ranges[-1][1]:
-                ranges[-1] = (ranges[-1][0], max(ranges[-1][1], end))
-            else:
-                ranges.append((start, end))
-            if len(ranges) >= limit:
-                break
-
-    blocks = []
-    for start, end in ranges:
-        body = "\n".join(f"{line_no + 1}: {lines[line_no]}" for line_no in range(start, end))
-        blocks.append(f"lines {start + 1}-{end}:\n{body}")
-    return "\n\n".join(blocks)
-
-
-def collect_plan_context(project_path: str, prompt: str, max_chars: int = PLAN_CONTEXT_MAX_CHARS) -> str:
-    mentions = _extract_file_mentions(prompt)
-    if not mentions and Path(project_path, "README.md").is_file():
-        mentions = ["README.md"]
-
-    sections: list[str] = []
-    remaining = max_chars
-    for mention in mentions:
-        path = _safe_project_file(project_path, mention)
-        if path is None:
-            continue
-        text = path.read_text(encoding="utf-8", errors="replace")
-        lines = text.splitlines()
-        rel = path.relative_to(Path(project_path).resolve()).as_posix()
-        parts = [f"## {rel}"]
-        outline = _python_outline(text) if path.suffix == ".py" else ""
-        if outline:
-            parts.append("Top-level outline:\n" + outline)
-        snippets = _snippet_around_matches(lines, _plan_keywords(prompt))
-        if snippets:
-            parts.append("Relevant snippets:\n" + snippets)
-        else:
-            parts.append("File head:\n" + "\n".join(lines[:160]))
-        section = "\n\n".join(parts)
-        if len(section) > remaining:
-            section = section[:remaining].rstrip() + "\n... (context truncated)"
-        sections.append(section)
-        remaining -= len(section)
-        if remaining <= 0:
-            break
-
-    if not sections:
-        return "未能自动定位明确文件；请基于用户目标给出保守、只读的下一步计划。"
-    return "\n\n---\n\n".join(sections)
-
-
-def normalize_plan_goal(prompt: str) -> str:
-    prompt = (prompt or "").strip()
-    legacy_prefix = "只读分析并输出实施计划，不要修改文件、不要运行会改变仓库状态的命令。"
-    marker = "目标："
-    if prompt.startswith(legacy_prefix) and marker in prompt:
-        return prompt.rsplit(marker, 1)[-1].strip()
-    return prompt
-
-
-def build_plan_prompt(job: sqlite3.Row) -> str:
-    goal = normalize_plan_goal(job["prompt"])
-    context = collect_plan_context(job["project_path"], goal)
-    return (
-        "你是远程开发的快速规划助手。网关已经只读提取了少量上下文；本次不要调用工具、不要修改文件、不要运行命令。\n"
-        "请只输出下一步改进计划，最多 8 条 bullet，每条不超过 40 个汉字，优先指出最高价值的 1-3 个动作。\n\n"
-        "用户目标：\n"
-        f"{goal}\n\n"
-        "只读上下文：\n"
-        f"{context}"
     )
 
 
@@ -1538,37 +1545,45 @@ def _communicate_safely(proc: subprocess.Popen, job_id: int) -> tuple[bytes | st
 
 def run_claude_for_job(job: sqlite3.Row, cancel_event: threading.Event) -> tuple[str, bool]:
     job_id = int(job["id"])
-    is_plan = (job["job_type"] or "claude") == "plan"
-    runtime_prompt = build_plan_prompt(job) if is_plan else build_claude_prompt(job)
-    bound_session = get_session(int(job["session_id"])) if job["session_id"] and not is_plan else None
+    job_type = job["job_type"] or "claude"
+    policy = build_prompt_policy(job["prompt"], str(job["project_path"]), job_type)
+    native_slash = job_type == "claude" and is_native_slash_prompt(job["prompt"])
+    native_plan = job_type == "claude" and is_native_plan_prompt(job["prompt"])
+    if native_plan:
+        runtime_prompt = native_plan_goal(job["prompt"])
+    elif native_slash:
+        runtime_prompt = job["prompt"]
+    else:
+        runtime_prompt = build_claude_prompt(job)
+    session = get_session(int(job["session_id"])) if job["session_id"] and policy.use_session else None
+    bound_session = session if can_resume_claude_session(policy, session) else None
     cmd = CLAUDE_CLI + [
         "--print",
         "--input-format", "text",
         "--output-format", "json",
-        "--max-turns", str(PLAN_MAX_TURNS if is_plan else MAX_TURNS),
+        "--max-turns", str(MAX_TURNS),
     ]
-    if not is_plan:
-        _extend_claude_runtime_flags(cmd)
-    if is_plan:
-        cmd.extend(["--bare", "--no-session-persistence"])
+    if policy.append_system_prompt:
+        cmd.extend(["--append-system-prompt", policy.append_system_prompt])
+    _extend_claude_runtime_flags(cmd)
+    if native_plan:
+        cmd.extend(["--permission-mode", "plan"])
+    if session and not bound_session:
+        append_job_event(job_id, "info", "isolated from active session history")
+    run_cwd = policy.run_cwd
+    if policy.fresh_lookup and run_cwd != job["project_path"]:
+        append_job_event(job_id, "info", f"fresh lookup neutral cwd: {run_cwd}")
     if bound_session and bound_session["claude_session_id"]:
         cmd.extend(["--resume", str(bound_session["claude_session_id"])])
     elif bound_session:
         cmd.extend(["--name", str(bound_session["name"])])
-    if is_plan:
-        cmd.extend([
-            "--permission-mode", "plan",
-            "--tools", "",
-            "--effort", "low",
-            "--max-budget-usd", "0.10",
-        ])
     append_job_event(job_id, "info", "starting Claude Code")
     write_job_log(job_id, f"$ {_redacted_claude_command(cmd)}")
-    write_job_log(job_id, f"cwd: {job['project_path']}")
+    write_job_log(job_id, f"cwd: {run_cwd}")
     write_job_log(job_id, f"prompt:\n{runtime_prompt}\n")
 
     try:
-        proc = _popen_claude(cmd, job["project_path"])
+        proc = _popen_claude(cmd, run_cwd)
     except Exception as e:
         append_job_event(job_id, "error", f"failed to start Claude Code: {e}")
         return f"Claude Code 启动失败:\n```\n{e}\n```", False
@@ -1581,7 +1596,7 @@ def run_claude_for_job(job: sqlite3.Row, cancel_event: threading.Event) -> tuple
 
     timed_out = False
     cancelled = False
-    timeout_seconds = PLAN_TIMEOUT if is_plan else TIMEOUT
+    timeout_seconds = TIMEOUT
     deadline = time.monotonic() + timeout_seconds
     try:
         while proc.poll() is None:
@@ -1613,9 +1628,14 @@ def run_claude_for_job(job: sqlite3.Row, cancel_event: threading.Event) -> tuple
         write_job_log(job_id, "\n[stderr]\n" + stderr_text)
 
     claude_session_id = extract_claude_session_id(stdout_text)
-    if claude_session_id and bound_session:
-        set_session_claude_session_id(int(bound_session["id"]), claude_session_id)
-        append_job_event(job_id, "info", f"bound Claude session {claude_session_id}")
+    claude_failed = (proc.returncode or 0) != 0 or claude_output_is_error(stdout_text)
+    if claude_session_id and session and policy.persist_claude_session:
+        if claude_failed:
+            set_session_claude_session_id(int(session["id"]), None)
+            append_job_event(job_id, "warn", "cleared Claude session after failed run")
+        else:
+            set_session_claude_session_id(int(session["id"]), claude_session_id)
+            append_job_event(job_id, "info", f"bound Claude session {claude_session_id}")
 
     if cancelled:
         return f"任务 #{job_id} 已取消。", True
@@ -1694,7 +1714,7 @@ def run_command_for_job(job: sqlite3.Row, cancel_event: threading.Event) -> tupl
 
 def run_job_payload(job: sqlite3.Row, cancel_event: threading.Event) -> tuple[str, bool]:
     job_type = job["job_type"] or "claude"
-    if job_type in {"claude", "plan"}:
+    if job_type == "claude":
         return run_claude_for_job(job, cancel_event)
     if job_type == "test":
         return run_command_for_job(job, cancel_event)
@@ -1710,16 +1730,18 @@ def worker_loop() -> None:
             continue
 
         job_id = int(job["id"])
+        quiet = (job["notification_mode"] or "verbose") == "quiet"
         cancel_event = threading.Event()
         with _worker_lock:
             _cancel_events[job_id] = cancel_event
 
         append_job_event(job_id, "info", "job running")
-        send_reply(
-            job["message_id"],
-            f"任务 #{job_id} 开始执行。\n项目：`{job['project_name']}`\n可发送 `!status {job_id}` 查看状态，或 `!cancel {job_id}` 取消。",
-            idempotency_key=f"job-{job_id}-start",
-        )
+        if not quiet:
+            send_reply(
+                job["message_id"],
+                f"任务 #{job_id} 开始执行。\n项目：`{job['project_name']}`\n可发送 `!dashboard` 查看进度，或 `!cancel {job_id}` 取消。",
+                idempotency_key=f"job-{job_id}-start",
+            )
 
         try:
             result, ok = run_job_payload(job, cancel_event)
@@ -1743,11 +1765,13 @@ def worker_loop() -> None:
         if final_status == "succeeded":
             update_session_from_job(job_id, result)
 
-        send_reply(
-            job["message_id"],
-            format_job_completion(job_id),
-            idempotency_key=f"job-{job_id}-done",
-        )
+        completion_text = format_tui_completion(job_id) if quiet else format_job_completion(job_id)
+        if completion_text:
+            send_reply(
+                job["message_id"],
+                completion_text,
+                idempotency_key=f"job-{job_id}-done",
+            )
     log.info("worker stopped")
 
 
@@ -1938,7 +1962,7 @@ def retry_job(sender_id: str, message_id: str, original_job_id: int) -> tuple[in
         return None, f"任务 #{original_job_id} 仍在进行中，不需要重试。"
 
     job_type = original["job_type"] or "claude"
-    if job_type not in {"claude", "plan", "test"}:
+    if job_type not in {"claude", "test"}:
         return None, f"任务 #{original_job_id} 的类型 `{job_type}` 已不属于网关核心能力，不能重试。"
 
     command: Any | None = None
@@ -1966,7 +1990,7 @@ def retry_job(sender_id: str, message_id: str, original_job_id: int) -> tuple[in
         f"已重试任务 #{original_job_id}，创建新任务 #{job_id}。\n"
         f"项目：`{original['project_name']}`\n"
         f"类型：`{job_type}`\n\n"
-        f"发送 `!status {job_id}` 查看进度，`!cancel {job_id}` 取消。"
+        f"发送 `!dashboard` 查看进度，`!cancel {job_id}` 取消。"
     )
 
 
@@ -1997,23 +2021,14 @@ def format_next_actions(row: sqlite3.Row) -> list[str]:
     job_type = row["job_type"] or "claude"
     if status == "failed":
         detail = f"{row['result'] or ''}\n{row['error'] or ''}".lower()
-        if job_type == "plan" and ("timeout" in detail or "超时" in detail):
-            return [
-                "缩小目标：`!plan <更具体目标>`",
-                f"重试：`!retry {job_id}`",
-                f"看日志：`!logs {job_id}`",
-                "健康检查：`!doctor`",
-            ]
         return [f"重试：`!retry {job_id}`", f"看日志：`!logs {job_id}`", "健康检查：`!doctor`"]
     if status == "cancelled":
         return [f"重试：`!retry {job_id}`", "回工作台：`!dashboard`"]
-    if status == "succeeded" and job_type == "plan":
-        return ["执行计划：直接发送下一步任务", "看工作区：`!diff`"]
     if status == "succeeded" and job_type == "test":
         return ["看改动：`!diff`", "回工作台：`!dashboard`"]
     if status == "succeeded":
         return ["看改动：`!diff`", "跑测试：`!test`", "回工作台：`!dashboard`"]
-    return [f"查看状态：`!status {job_id}`", f"取消：`!cancel {job_id}`"]
+    return ["回工作台：`!dashboard`", f"取消：`!cancel {job_id}`"]
 
 
 def format_job_completion(job_id: int) -> str:
@@ -2036,133 +2051,50 @@ def format_job_completion(job_id: int) -> str:
     return "\n".join(lines).strip()
 
 
-def format_job_detail(job_id: int) -> str:
+def format_tui_completion(job_id: int) -> str:
     row = get_job(job_id)
     if not row:
-        return f"没有找到任务 #{job_id}。"
-    lines = [
-        f"任务 #{job_id}",
-        f"状态：`{row['status']}`",
-        f"项目：`{row['project_name']}`",
-        f"类型：`{row['job_type']}`",
-        f"创建：{row['created_at']}",
-    ]
-    if row["session_id"]:
-        session = get_session(int(row["session_id"]))
-        if session:
-            lines.append(f"会话：`{session['name']}` #{session['id']}")
-    if row["started_at"]:
-        lines.append(f"开始：{row['started_at']}")
-    if row["finished_at"]:
-        lines.append(f"结束：{row['finished_at']}")
-    lines.extend(["", f"Prompt：{row['prompt']}"])
-    if row["result"]:
-        lines.extend(["", _short(row["result"], 2200)])
-    return "\n".join(lines)
-
-
-def format_status(sender_id: str) -> str:
-    project_name, project_path = get_active_project(sender_id)
-    init_db()
-    with _db_lock, _connect() as conn:
-        counts = {
-            row["status"]: row["n"]
-            for row in conn.execute("SELECT status, COUNT(*) AS n FROM jobs GROUP BY status")
-        }
-    recent = list_recent_jobs(sender_id, limit=5)
-    lines = [
-        "Gateway online",
-        f"Worker：`{'running' if is_worker_running() else 'stopped'}`",
-        f"当前项目：`{project_name}`",
-        f"路径：`{_display_path(project_path)}`",
-        f"任务统计：{counts or '{}'}",
-    ]
-    if recent:
-        lines.extend(["", "最近任务："])
-        lines.extend(format_job_line(row) for row in recent)
-    return "\n".join(lines)
-
-
-def format_projects(sender_id: str) -> str:
-    active, _ = get_active_project(sender_id)
-    lines = ["可用项目："]
-    for name, path in PROJECTS.items():
-        mark = "*" if name == active else " "
-        lines.append(f"{mark} `{name}` - `{_display_path(path)}`")
-    lines.append("")
-    lines.append("使用 `!project <name>` 切换。")
-    return "\n".join(lines)
-
-
-def format_sessions(sender_id: str) -> str:
-    project_name, _ = get_active_project(sender_id)
-    active = get_active_session(sender_id, project_name)
-    sessions = list_sessions(sender_id, project_name, limit=10)
-    lines = [f"项目 `{project_name}` 的会话："]
-    if not sessions:
-        lines.append("暂无会话。使用 `!new-session <name>` 创建。")
-        return "\n".join(lines)
-    for session in sessions:
-        mark = "[active]" if active and active["id"] == session["id"] else "[ ]"
-        claude_state = "bound" if session["claude_session_id"] else "new"
-        lines.append(
-            f"{mark} #{session['id']} `{session['name']}` {session['status']} "
-            f"claude={claude_state} updated={session['updated_at']}"
-        )
-    lines.append("")
-    lines.append("使用 `!session <id|name>` 切换，`!close-session` 关闭当前会话。")
-    return "\n".join(lines)
-
-
-def format_approval(approval_id: int) -> str:
-    approval = get_approval(approval_id)
-    if not approval:
-        return f"审批 #{approval_id} 不存在。"
-    payload = json.loads(approval["payload_json"])
-    lines = [
-        f"需要审批 #{approval_id}",
-        f"动作：`{approval['action']}`",
-        f"项目：`{approval['project_name']}`",
-        f"状态：`{approval['status']}`",
-        "",
-    ]
-    if approval["action"] == "custom_test":
-        lines.append(f"command：`{' '.join(payload.get('command', []))}`")
-    else:
-        lines.append(json.dumps(payload, ensure_ascii=False, indent=2))
-    lines.extend(["", f"批准：`!approve {approval_id}`", f"拒绝：`!reject {approval_id}`"])
-    return "\n".join(lines)
+        return ""
+    result = row["result"] or row["error"] or ""
+    if result:
+        text = _short(expose_markdown_link_urls(result))
+        if row["status"] == "failed":
+            return "\n".join([
+                text,
+                "",
+                f"查看日志：`!logs {job_id}`",
+                f"重试：`!retry {job_id}`",
+            ]).strip()
+        return text
+    if row["status"] == "succeeded":
+        return "Claude Code 无输出"
+    return f"任务 #{job_id} {row['status']}。"
 
 
 def format_dashboard(sender_id: str) -> str:
     project_name, project_path = get_active_project(sender_id)
-    session = get_active_session(sender_id, project_name)
     recent_jobs = list_recent_jobs(sender_id, limit=12)
     active_jobs = [row for row in recent_jobs if row["status"] in {"created", "queued", "running", "cancelling"}]
     failed_jobs = [row for row in recent_jobs if is_unresolved_failed_job(row)]
     latest_completed = next((row for row in recent_jobs if row["status"] in {"succeeded", "failed", "cancelled"}), None)
     latest_test = next((row for row in recent_jobs if row["job_type"] == "test"), None)
-    approvals = list_pending_approvals(sender_id, limit=5)
     worktree_ok, worktree_detail, dirty_count = git_worktree_summary(project_path)
 
     recommendations: list[str] = []
-    if approvals:
-        recommendations.append("处理审批：`!approvals`")
     if active_jobs:
-        recommendations.append(f"查看任务：`!status {active_jobs[0]['id']}`")
+        recommendations.append(f"取消任务：`!cancel {active_jobs[0]['id']}`")
     if failed_jobs:
         recommendations.append(f"重试失败：`!retry {failed_jobs[0]['id']}`")
     if dirty_count:
         recommendations.append("查看改动：`!diff`")
         recommendations.append("验证改动：`!test`")
     if not recommendations:
-        recommendations.append("直接发送下一步任务，或用 `!plan <目标>` 快速规划")
+        recommendations.append("直接发送下一步任务，或用 `/plan <目标>` 规划")
 
     lines = [
         "Mobile Coding Dashboard",
         f"项目：`{project_name}`",
         f"分支：`{git_current_branch(project_path)}`",
-        f"会话：`{session['name']}` #{session['id']}" if session else "会话：无",
         f"Worker：`{'running' if is_worker_running() else 'stopped'}` / Watchdog：`{'running' if is_watchdog_running() else 'stopped'}`",
         f"工作区：`{worktree_detail}`" if worktree_ok else f"工作区：`{worktree_detail}`",
     ]
@@ -2174,15 +2106,9 @@ def format_dashboard(sender_id: str) -> str:
     lines.extend(format_job_line(row) for row in failed_jobs[:3]) if failed_jobs else lines.append("无")
     lines.extend(["", "最近测试："])
     lines.append(format_job_line(latest_test) if latest_test else "无")
-    lines.extend(["", "待审批："])
-    if approvals:
-        for approval in approvals:
-            lines.append(f"#{approval['id']} `{approval['action']}` {approval['created_at']}")
-    else:
-        lines.append("无")
     lines.extend(["", "建议下一步："])
     lines.extend(recommendations[:4])
-    lines.extend(["", "快捷命令：`!doctor` `!diff` `!test` `!retry <id>` `!sessions`"])
+    lines.extend(["", "快捷命令：`!doctor` `!cancel <id>` `!diff` `!test` `!logs <id>` `!retry <id>`"])
     return "\n".join(lines)
 
 
@@ -2241,10 +2167,7 @@ def format_doctor(sender_id: str) -> str:
         failed_count = conn.execute(
             "SELECT COUNT(*) AS n FROM jobs WHERE status = 'failed'"
         ).fetchone()["n"]
-        pending_approvals = conn.execute(
-            "SELECT COUNT(*) AS n FROM approvals WHERE status = 'pending'"
-        ).fetchone()["n"]
-    lines.append(f"[ok] 状态库：active_jobs={active_count} failed_jobs={failed_count} pending_approvals={pending_approvals}")
+    lines.append(f"[ok] 状态库：active_jobs={active_count} failed_jobs={failed_count}")
 
     if all(line.startswith("[ok]") for line in lines if line.startswith("[")):
         lines.extend(["", "结论：网关健康，可以继续手机远程开发。"])
@@ -2253,72 +2176,21 @@ def format_doctor(sender_id: str) -> str:
     return "\n".join(lines)
 
 
-def format_morning_report(sender_id: str) -> str:
-    project_name, _ = get_active_project(sender_id)
-    init_db()
-    with _db_lock, _connect() as conn:
-        jobs = list(
-            conn.execute(
-                """
-                SELECT * FROM jobs
-                WHERE sender_id = ?
-                ORDER BY id DESC
-                LIMIT 12
-                """,
-                (sender_id,),
-            )
-        )
-        audits = list(
-            conn.execute(
-                """
-                SELECT * FROM audit_logs
-                WHERE sender_id = ?
-                ORDER BY id DESC
-                LIMIT 8
-                """,
-                (sender_id,),
-            )
-        )
-    lines = [f"晨间远程开发报告 - `{project_name}`", ""]
-    lines.append("最近任务：")
-    if jobs:
-        lines.extend(format_job_line(row) for row in jobs)
-    else:
-        lines.append("无")
-    lines.extend(["", "最近审计："])
-    if audits:
-        for row in audits:
-            lines.append(f"{row['ts']} `{row['action']}` {_compact_text(row['detail'], 120)}".strip())
-    else:
-        lines.append("无")
-    lines.extend(["", "建议明早手机验收：`!dashboard`、`!diff`、`!test`、`!sessions`。"])
-    return "\n".join(lines)
-
-
 def format_help() -> str:
     return "\n".join([
         "交互规则：",
         "直接发送自然语言需求 -> 交给 Claude Code",
-        "`/xxx` -> 原样交给 Claude Code（例如 `/plan`、`/insights`）",
+        "`/xxx` -> 按 Claude Code 原生命令处理（例如 `/plan`、`/insights`）",
         "`!xxx` -> 网关控制命令",
         "",
-        "常用网关命令：",
+        "网关命令：",
         "`!dashboard` 手机工作台",
-        "`!status [id]` 查看网关或任务状态",
-        "`!logs <id>` 查看任务日志尾部",
-        "`!cancel [id]` 取消任务",
-        "`!retry <id>` 重试失败或已取消任务",
-        "`!test [command]` 运行测试；自定义命令需审批",
         "`!doctor` 健康检查与自愈状态",
-        "`!sessions` 查看会话",
-        "`!new-session <name>` 创建并切换会话",
-        "`!session <id|name>` 切换会话",
-        "`!close-session` 关闭当前会话",
+        "`!cancel [id]` 取消任务",
         "`!diff` 查看 git diff 摘要",
-        "`!projects` / `!project <name>` 查看或切换项目白名单",
-        "`!approve <id>` / `!reject <id>` 处理审批",
-        "",
-        "可选：`!plan <目标>` 是网关快速只读规划；Claude Code 原生 `/plan` 请直接发送 `/plan`。",
+        "`!test` 自动识别并运行测试",
+        "`!logs <id>` 查看任务日志尾部",
+        "`!retry <id>` 重试失败或已取消任务",
     ])
 
 
@@ -2328,9 +2200,12 @@ def enqueue_prompt(
     prompt: str,
     job_type: str = "claude",
     command: list[str] | None = None,
+    notification_mode: str = "verbose",
 ) -> tuple[int, str]:
     project_name, project_path = get_active_project(sender_id)
-    session = get_active_session(sender_id, project_name) if job_type == "claude" else None
+    policy = build_prompt_policy(prompt, project_path, job_type)
+    session = get_active_session(sender_id, project_name) if policy.use_session else None
+    initial_status = "queued" if notification_mode == "quiet" else "created"
     job_id = create_job(
         sender_id,
         message_id,
@@ -2340,10 +2215,13 @@ def enqueue_prompt(
         job_type=job_type,
         command=command,
         session_id=int(session["id"]) if session else None,
-        status="created",
+        status=initial_status,
+        notification_mode=notification_mode,
     )
     append_job_event(job_id, "info", "created from Feishu message")
     log_audit(sender_id, "job.create", project_name, "job", job_id, f"{job_type}: {prompt[:120]}")
+    if notification_mode == "quiet":
+        return job_id, ""
     worker_note = "" if is_worker_running() else "\n\n注意：worker 当前未运行，任务会保持 queued。"
     session_note = f"\n会话：`{session['name']}` #{session['id']}" if session else ""
     return job_id, (
@@ -2351,7 +2229,7 @@ def enqueue_prompt(
         f"项目：`{project_name}`\n"
         f"类型：`{job_type}`\n"
         f"状态：`queued`{session_note}\n\n"
-        f"发送 `!status {job_id}` 查看进度，`!cancel {job_id}` 取消。"
+        f"发送 `!dashboard` 查看进度，`!cancel {job_id}` 取消。"
         f"{worker_note}"
     )
 
@@ -2370,58 +2248,6 @@ def send_enqueued_reply(
         release_job(job_id)
 
 
-def approve_request(sender_id: str, message_id: str, approval_id: int) -> tuple[int | None, str]:
-    approval = get_approval(approval_id)
-    if not approval:
-        return None, f"审批 #{approval_id} 不存在。"
-    if approval["sender_id"] != sender_id:
-        return None, f"审批 #{approval_id} 不属于当前用户。"
-    if approval["status"] != "pending":
-        return None, f"审批 #{approval_id} 已处理，状态：{approval['status']}。"
-
-    payload = json.loads(approval["payload_json"])
-    project_name = approval["project_name"]
-    project_path = PROJECTS.get(project_name)
-    if not project_path:
-        update_approval(approval_id, "rejected", "project no longer exists")
-        return None, f"审批 #{approval_id} 的项目 `{project_name}` 不存在，已拒绝。"
-
-    action = approval["action"]
-    if action == "custom_test":
-        job_id = create_job(
-            sender_id,
-            message_id,
-            f"custom test: {' '.join(payload.get('command', []))}",
-            project_name,
-            project_path,
-            job_type="test",
-            command=payload.get("command", []),
-            approval_id=approval_id,
-            status="created",
-        )
-    else:
-        update_approval(approval_id, "rejected", "unsupported approval action")
-        return None, f"审批 #{approval_id} 的动作 `{action}` 已不属于网关核心能力，请直接发送自然语言需求，让 Claude Code 按项目原生流程处理。"
-
-    update_approval(approval_id, "approved", f"created job #{job_id}")
-    append_job_event(job_id, "info", f"created from approval #{approval_id}")
-    log_audit(sender_id, "approval.approve", project_name, "approval", approval_id, f"job #{job_id}")
-    return job_id, f"已批准审批 #{approval_id}，创建任务 #{job_id}。\n发送 `!status {job_id}` 查看进度。"
-
-
-def reject_request(sender_id: str, approval_id: int) -> str:
-    approval = get_approval(approval_id)
-    if not approval:
-        return f"审批 #{approval_id} 不存在。"
-    if approval["sender_id"] != sender_id:
-        return f"审批 #{approval_id} 不属于当前用户。"
-    if approval["status"] != "pending":
-        return f"审批 #{approval_id} 已处理，状态：{approval['status']}。"
-    update_approval(approval_id, "rejected", "rejected by user")
-    log_audit(sender_id, "approval.reject", approval["project_name"], "approval", approval_id)
-    return f"已拒绝审批 #{approval_id}。"
-
-
 def handle_command(sender_id: str, message_id: str, text: str) -> bool:
     stripped = text.strip()
     if not stripped.startswith(GATEWAY_PREFIXES):
@@ -2432,7 +2258,7 @@ def handle_command(sender_id: str, message_id: str, text: str) -> bool:
     arg = parts[1].strip() if len(parts) > 1 else ""
     display_command = f"{GATEWAY_PREFIX}{command}"
 
-    if command in {"help", "h"}:
+    if command == "help":
         send_reply(message_id, format_help(), idempotency_key=f"cmd-help-{message_id}")
         return True
 
@@ -2440,96 +2266,8 @@ def handle_command(sender_id: str, message_id: str, text: str) -> bool:
         send_reply(message_id, format_doctor(sender_id), idempotency_key=f"cmd-doctor-{message_id}")
         return True
 
-    if command in {"dashboard", "dash"}:
+    if command == "dashboard":
         send_reply(message_id, format_dashboard(sender_id), idempotency_key=f"cmd-dashboard-{message_id}")
-        return True
-
-    if command == "status":
-        job_id = _parse_job_id(arg)
-        text_out = format_job_detail(job_id) if job_id is not None else format_status(sender_id)
-        send_reply(message_id, text_out, idempotency_key=f"cmd-status-{message_id}")
-        return True
-
-    if command == "projects":
-        send_reply(message_id, format_projects(sender_id), idempotency_key=f"cmd-projects-{message_id}")
-        return True
-
-    if command == "project":
-        if not arg:
-            send_reply(message_id, format_projects(sender_id), idempotency_key=f"cmd-project-{message_id}")
-            return True
-        if not set_active_project(sender_id, arg):
-            send_reply(
-                message_id,
-                f"未知项目 `{arg}`。\n\n{format_projects(sender_id)}",
-                idempotency_key=f"cmd-project-miss-{message_id}",
-            )
-            return True
-        send_reply(
-            message_id,
-            f"已切换到项目 `{arg}`。\n路径：`{_display_path(PROJECTS[arg])}`",
-            idempotency_key=f"cmd-project-set-{message_id}",
-        )
-        return True
-
-    if command == "sessions":
-        send_reply(message_id, format_sessions(sender_id), idempotency_key=f"cmd-sessions-{message_id}")
-        return True
-
-    if command == "new-session":
-        if not arg:
-            send_reply(message_id, "请指定会话名，例如：`!new-session fix-login`。", idempotency_key=f"cmd-new-session-help-{message_id}")
-            return True
-        project_name, _ = get_active_project(sender_id)
-        session_id = create_session(sender_id, project_name, arg)
-        send_reply(
-            message_id,
-            f"已创建并切换到会话 #{session_id} `{arg}`。\n后续 Claude 任务会携带这个会话的滚动摘要。",
-            use_markdown=False,
-            idempotency_key=f"cmd-new-session-{message_id}",
-        )
-        return True
-
-    if command == "session":
-        project_name, _ = get_active_project(sender_id)
-        if not arg:
-            send_reply(message_id, format_sessions(sender_id), idempotency_key=f"cmd-session-list-{message_id}")
-            return True
-        session = find_session(sender_id, project_name, arg)
-        if not session:
-            send_reply(message_id, f"没有找到会话 `{arg}`。\n\n{format_sessions(sender_id)}", idempotency_key=f"cmd-session-miss-{message_id}")
-            return True
-        set_active_session(sender_id, int(session["id"]))
-        send_reply(message_id, f"已切换到会话 #{session['id']} `{session['name']}`。", idempotency_key=f"cmd-session-set-{message_id}")
-        return True
-
-    if command == "close-session":
-        session = close_active_session(sender_id)
-        if not session:
-            send_reply(message_id, "当前没有活动会话。", idempotency_key=f"cmd-close-session-none-{message_id}")
-        else:
-            send_reply(message_id, f"已关闭会话 #{session['id']} `{session['name']}`。", idempotency_key=f"cmd-close-session-{message_id}")
-        return True
-
-    if command in {"run", "new"}:
-        if not arg:
-            send_reply(message_id, "直接发送任务内容即可交给 Claude Code，例如：`修复登录超时问题`。")
-            return True
-        job_id, reply_text = enqueue_prompt(sender_id, message_id, arg)
-        send_enqueued_reply(message_id, job_id, reply_text, idempotency_key=f"job-create-{message_id}")
-        return True
-
-    if command == "plan":
-        if not arg:
-            send_reply(message_id, "请在命令后写快速规划目标，例如：`!plan 重构认证模块`。Claude Code 原生 `/plan` 请直接发送 `/plan`。")
-            return True
-        job_id, reply_text = enqueue_prompt(sender_id, message_id, arg, job_type="plan")
-        send_enqueued_reply(
-            message_id,
-            job_id,
-            reply_text,
-            idempotency_key=f"job-plan-{message_id}",
-        )
         return True
 
     if command == "diff":
@@ -2541,19 +2279,19 @@ def handle_command(sender_id: str, message_id: str, text: str) -> bool:
     if command == "test":
         project_name, project_path = get_active_project(sender_id)
         if arg:
-            custom_command = parse_command_arg(arg)
-            approval_id = create_approval(
-                sender_id,
+            send_reply(
                 message_id,
-                project_name,
-                "custom_test",
-                {"command": custom_command},
+                "`!test` 只运行自动识别的项目测试。自定义命令请直接用自然语言交给 Claude Code。",
+                idempotency_key=f"cmd-test-custom-disabled-{message_id}",
             )
-            send_reply(message_id, format_approval(approval_id), idempotency_key=f"approval-test-{message_id}")
             return True
         command_args = detect_test_command(project_path)
         if not command_args:
-            send_reply(message_id, "未能自动识别测试命令。可使用 `!test <command>` 发起自定义测试审批。", idempotency_key=f"cmd-test-missing-{message_id}")
+            send_reply(
+                message_id,
+                "未能自动识别测试命令。请直接发送自然语言，让 Claude Code 按项目流程运行合适的测试。",
+                idempotency_key=f"cmd-test-missing-{message_id}",
+            )
             return True
         job_id, reply_text = enqueue_prompt(
             sender_id,
@@ -2568,42 +2306,6 @@ def handle_command(sender_id: str, message_id: str, text: str) -> bool:
             reply_text,
             idempotency_key=f"job-test-{message_id}",
         )
-        return True
-
-    if command == "approvals":
-        approvals = list_pending_approvals(sender_id)
-        if not approvals:
-            send_reply(message_id, "当前没有待审批项。", idempotency_key=f"cmd-approvals-empty-{message_id}")
-        else:
-            send_reply(
-                message_id,
-                "\n\n".join(format_approval(int(row["id"])) for row in approvals),
-                idempotency_key=f"cmd-approvals-{message_id}",
-        )
-        return True
-
-    if command == "approve":
-        approval_id = _parse_job_id(arg)
-        if approval_id is None:
-            send_reply(message_id, "请指定审批 id，例如：`!approve 3`。", idempotency_key=f"cmd-approve-help-{message_id}")
-            return True
-        job_id, reply_text = approve_request(sender_id, message_id, approval_id)
-        if job_id is None:
-            send_reply(message_id, reply_text, idempotency_key=f"cmd-approve-{message_id}")
-        else:
-            send_enqueued_reply(message_id, job_id, reply_text, idempotency_key=f"cmd-approve-{message_id}")
-        return True
-
-    if command == "reject":
-        approval_id = _parse_job_id(arg)
-        if approval_id is None:
-            send_reply(message_id, "请指定审批 id，例如：`!reject 3`。", idempotency_key=f"cmd-reject-help-{message_id}")
-            return True
-        send_reply(message_id, reject_request(sender_id, approval_id), idempotency_key=f"cmd-reject-{message_id}")
-        return True
-
-    if command == "morning":
-        send_reply(message_id, format_morning_report(sender_id), idempotency_key=f"cmd-morning-{message_id}")
         return True
 
     if command == "cancel":
@@ -2683,8 +2385,7 @@ def handle_event(raw_line: bytes | str) -> None:
     if handle_command(sender_id, message_id, text):
         return
 
-    job_id, reply_text = enqueue_prompt(sender_id, message_id, text)
-    send_enqueued_reply(message_id, job_id, reply_text, idempotency_key=f"job-create-{message_id}")
+    enqueue_prompt(sender_id, message_id, text, notification_mode="quiet")
 
 
 # ── 主循环 ────────────────────────────────────────────

@@ -107,7 +107,9 @@ def test_e2e_mock_full_flow():
     jobs = gateway.list_recent_jobs("ou_user1")
     assert len(jobs) == 1
     assert jobs[0]["prompt"] == "list files"
-    assert "已创建任务 #1" in reply_calls[0]["text"]
+    assert jobs[0]["status"] == "queued"
+    assert jobs[0]["notification_mode"] == "quiet"
+    assert reply_calls == []
 
     proc = MagicMock()
     stdin = MagicMock()
@@ -162,5 +164,5 @@ def test_e2e_mock_claude_error():
 
     assert job_id == job["id"]
     assert ok is False
-    assert "执行出错" in result
+    assert "执行失败" in result
     assert "permission denied" in result

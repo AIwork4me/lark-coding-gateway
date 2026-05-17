@@ -1,68 +1,61 @@
 # Mobile Product Upgrade Verification
 
-Date: 2026-05-16
+Date: 2026-05-17
 
 Scope: single-user Feishu mobile control plane for Claude Code running on the office PC.
 
 ## Automatic Verification
 
-- `!retry <id>`: covered by tests for cloning failed jobs and rejecting active jobs.
-- `!dashboard`: covered by tests for pending approvals, active sessions, failed jobs, and retry recommendations.
-- Job completion next actions: covered by tests for failed jobs and `!plan` follow-up suggestions.
-- Claude Code session binding: covered by tests for saving Claude `session_id`, using `--resume`, and showing `claude=bound/new` in `!sessions`.
-- Native Claude Code slash passthrough: covered by tests for `/plan` and `/insights`.
+- Core command surface: `!help`, `!dashboard`, `!doctor`, `!cancel`, `!diff`, `!test`, `!logs`, and `!retry`.
+- Removed Gateway commands: tests assert `!status`, `!plan`, project switching, session management, approval commands, `!run`, and `!morning` return unknown-command replies and do not create jobs.
+- TUI-like quiet replies: ordinary natural-language jobs send only the final Claude Code answer.
+- Context hygiene: fresh lookup prompts do not attach active coding sessions, do not resume polluted Claude sessions, and use a TUI-like cwd/prompt policy.
+- Native Claude Code slash handling: `/plan` maps to CLI plan mode and `/insights` remains literal slash input.
+- Recovery UX: failed quiet jobs point to `!logs <id>` and `!retry <id>`.
 - Windows startup scripts: covered by `-WhatIf` tests for start, stop, install startup task, and uninstall startup task.
-- Full regression: `python -m pytest -q` -> `98 passed`.
 
 ## Manual Feishu Verification Todo
 
-1. Send `!doctor`.
+1. Send `!help`.
+   Expected: only `!dashboard`, `!doctor`, `!cancel`, `!diff`, `!test`, `!logs`, and `!retry` are listed.
+
+2. Send `!dashboard`.
+   Expected: current project, branch, Worker/Watchdog status, workspace summary, active jobs, recent failures, latest test, and next-step recommendations. It should not show session-management or approval concepts.
+
+3. Send `!doctor`.
    Expected: Worker, Watchdog, SQLite, Feishu event bus, Claude Code, sender allowlist, and project allowlist are all `[ok]`.
 
-2. Send `!help`.
-   Expected: the interaction model is shown: plain text and `/xxx` go to Claude Code; `!xxx` is the gateway control namespace.
+4. Send a removed command such as `!plan read README`.
+   Expected: unknown Gateway command. No job should be created.
 
-3. Send `!dashboard`.
-   Expected: `Mobile Coding Dashboard`, current project, branch, session, Worker/Watchdog status, workspace summary, recent failed jobs, latest test, and next-step recommendations.
+5. Send `!test npm run slow`.
+   Expected: no custom command job and no approval flow. The reply should explain that `!test` only runs auto-detected tests.
 
-4. Retry an existing failed job, for example `!retry 7`.
-   Expected: a new queued job is created with text like `已重试任务 #7，创建任务 #<new_id>`; use `!status <new_id>` and `!logs <new_id>` to inspect it.
-
-5. Verify next-step suggestions.
-   After a job succeeds, fails, or is cancelled, the completion reply should include `下一步建议` with commands such as `!retry`, `!logs`, `!doctor`, `!diff`, `!test`, or `!dashboard`.
-
-6. Verify Claude Code session binding.
-   Send:
+6. Send:
    ```text
-   !new-session park-session-smoke
-   只回复一句 session smoke ok，不要修改文件
-   !sessions
+   请只回复四个字：中文正常
    ```
-   Expected: the active session line changes from `claude=new` to `claude=bound` after the first successful Claude job.
+   Expected: Feishu should only receive `中文正常`.
 
-7. Verify session resume behavior.
-   In the same session, send:
+7. Send:
    ```text
-   基于刚才的会话，只回复你是否记得上一条任务，不要修改文件
+   /plan 阅读 README，提出一个让新用户更容易上手的最小改进建议。不要修改文件。
    ```
-   Expected: the job runs in the same Claude Code session. The result should be consistent with resumed context.
+   Expected: Claude Code plan-mode behavior, quiet final reply, no Gateway job metadata.
 
-8. Optional office-PC startup validation.
+8. Send:
+   ```text
+   今天上海天气怎么样？请给出官方来源链接。
+   ```
+   Expected: fresh lookup should not inherit coding-session memory or selected project context, and should return current weather with visible source URLs when search is configured.
+
+9. Retry an existing failed job with `!retry <id>`.
+   Expected: a new queued job is created. Use `!dashboard` and `!logs <new_id>` to inspect it.
+
+10. Optional office-PC startup validation.
    In PowerShell:
    ```powershell
    .\scripts\stop_gateway.ps1
-   $repo = "C:\path\to\lark-coding-gateway"
-   Set-Location $repo
-   $env:LARK_ALLOWED_SENDERS="你的 open_id"
-   $env:LARK_PROJECTS="gateway=$repo"
-   $env:CLAUDE_WORKING_DIR=$repo
    .\scripts\start_gateway.ps1
    ```
    Then send `!doctor` from Feishu.
-
-9. Optional login autostart validation.
-   In PowerShell:
-   ```powershell
-   .\scripts\install_startup_task.ps1
-   ```
-   Re-login or reboot the office PC, then send `!doctor` from Feishu.

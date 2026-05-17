@@ -45,13 +45,13 @@ def test_working_dir_custom():
 
 
 def test_max_turns_default():
-    """CLAUDE_MAX_TURNS 默认为 10"""
+    """CLAUDE_MAX_TURNS 默认为 20"""
     with patch.dict(os.environ, {}, clear=True):
         os.environ.pop("CLAUDE_MAX_TURNS", None)
         import importlib
         import gateway
         importlib.reload(gateway)
-        assert gateway.MAX_TURNS == 10
+        assert gateway.MAX_TURNS == 20
 
 
 def test_max_turns_custom():

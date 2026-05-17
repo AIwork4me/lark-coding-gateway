@@ -1,4 +1,4 @@
-"""阶段 2-4：会话、审批、diff/test/报告工作流。"""
+"""阶段 2-4：上下文卫生、diff/test、恢复工作流。"""
 
 import json
 import sys
@@ -21,26 +21,6 @@ class FakeStdin:
         self.closed = True
 
 
-def test_session_commands_create_switch_and_close():
-    import gateway
-
-    with patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(make_event(event_id="s1", message_id="m1", content="!new-session feature-x"))
-        gateway.handle_event(make_event(event_id="s2", message_id="m2", content="!sessions"))
-
-    active = gateway.get_active_session("ou_user1")
-    assert active["name"] == "feature-x"
-    assert "`feature-x`" in mock_reply.call_args_list[-1][0][1]
-    assert "[active]" in mock_reply.call_args_list[-1][0][1]
-    assert mock_reply.call_args_list[0].kwargs["use_markdown"] is False
-
-    with patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(make_event(event_id="s3", message_id="m3", content="!close-session"))
-
-    assert "已关闭会话" in mock_reply.call_args[0][1]
-    assert gateway.get_active_session("ou_user1") is None
-
-
 def test_session_summary_is_added_to_claude_prompt():
     import gateway
 
@@ -61,6 +41,178 @@ def test_session_summary_is_added_to_claude_prompt():
     assert "deep-work" in prompt
     assert "previous result summary" in prompt
     assert "implement next step" in prompt
+
+
+def test_transient_results_do_not_pollute_session_memory():
+    import gateway
+
+    session_id = gateway.create_session("ou_user1", "default", "clean-memory")
+    job_id = gateway.create_job(
+        "ou_user1",
+        "om_1",
+        "今天东莞天气怎么样？",
+        "default",
+        gateway.PROJECTS["default"],
+        session_id=session_id,
+    )
+
+    gateway.update_session_from_job(job_id, "我无法查询实时天气信息（网络搜索权限未开启）。")
+
+    assert gateway.get_session(session_id)["summary"] == ""
+
+
+def test_existing_transient_summary_is_filtered_from_claude_prompt():
+    import gateway
+
+    session_id = gateway.create_session("ou_user1", "default", "deep-work")
+    with gateway._db_lock, gateway._connect() as conn:
+        conn.execute(
+            "UPDATE sessions SET summary = ? WHERE id = ?",
+            (
+                "- #1 设计决定 => 保留简洁命令模型\n"
+                "- #2 今天东莞天气怎么样？ => 我无法查询实时天气信息（网络搜索权限未开启）。",
+                session_id,
+            ),
+        )
+        conn.commit()
+    job_id = gateway.create_job(
+        "ou_user1",
+        "om_1",
+        "继续优化交互体验",
+        "default",
+        gateway.PROJECTS["default"],
+        session_id=session_id,
+    )
+
+    prompt = gateway.build_claude_prompt(gateway.get_job(job_id))
+
+    assert "保留简洁命令模型" in prompt
+    assert "网络搜索权限未开启" not in prompt
+
+
+def test_fresh_lookup_prompt_does_not_attach_active_session():
+    import gateway
+
+    session_id = gateway.create_session("ou_user1", "default", "coding-work")
+    with patch("gateway.send_reply"):
+        gateway.handle_event(make_event(event_id="fresh1", message_id="m1", content="今天东莞天气怎么样？"))
+
+    job = gateway.get_job(1)
+
+    assert job["session_id"] is None
+    assert gateway.get_active_session("ou_user1")["id"] == session_id
+
+
+def test_fresh_lookup_prompt_is_forwarded_verbatim():
+    import gateway
+
+    job_id = gateway.create_job(
+        "ou_user1",
+        "om_1",
+        "今天上海天气怎么样？",
+        "default",
+        gateway.PROJECTS["default"],
+    )
+
+    prompt = gateway.build_claude_prompt(gateway.get_job(job_id))
+
+    assert prompt == "今天上海天气怎么样？"
+
+
+def test_prompt_policy_is_single_source_for_fresh_lookup(monkeypatch, tmp_path):
+    import gateway
+
+    neutral_cwd = tmp_path / "neutral"
+    neutral_cwd.mkdir()
+    project_cwd = str(tmp_path / "project")
+    monkeypatch.setattr(gateway, "_default_fresh_lookup_cwd", lambda: str(neutral_cwd))
+
+    policy = gateway.build_prompt_policy("what is the weather in Shanghai today?", project_cwd, "claude")
+
+    assert policy.fresh_lookup is True
+    assert policy.use_session is False
+    assert policy.persist_claude_session is False
+    assert policy.run_cwd == str(neutral_cwd)
+    assert policy.append_system_prompt is not None
+
+
+def test_prompt_policy_keeps_coding_jobs_in_project_context(tmp_path):
+    import gateway
+
+    project_cwd = str(tmp_path / "project")
+    policy = gateway.build_prompt_policy("continue fixing the auth bug", project_cwd, "claude")
+
+    assert policy.fresh_lookup is False
+    assert policy.use_session is True
+    assert policy.persist_claude_session is True
+    assert policy.run_cwd == project_cwd
+    assert policy.append_system_prompt is None
+
+
+def test_fresh_lookup_job_does_not_resume_or_rewrite_prompt(monkeypatch, tmp_path):
+    import gateway
+
+    neutral_cwd = tmp_path / "neutral"
+    neutral_cwd.mkdir()
+    monkeypatch.setattr(gateway, "_default_fresh_lookup_cwd", lambda: str(neutral_cwd))
+    gateway.CLAUDE_ALLOWED_TOOLS = ["WebSearch"]
+    job_id = gateway.create_job(
+        "ou_user1",
+        "om_1",
+        "今天上海天气怎么样？",
+        "default",
+        gateway.PROJECTS["default"],
+    )
+    captured = {}
+
+    class DoneProc:
+        pid = 1
+        returncode = 0
+
+        def __init__(self):
+            self.stdin = FakeStdin()
+
+        def poll(self):
+            return 0
+
+        def communicate(self, timeout=None):
+            return ('{"result":"ok","session_id":"33333333-3333-3333-3333-333333333333"}', "")
+
+    def fake_popen(cmd, cwd):
+        proc = DoneProc()
+        captured["cmd"] = cmd
+        captured["cwd"] = cwd
+        captured["stdin"] = proc.stdin
+        return proc
+
+    with patch("gateway._popen_claude", side_effect=fake_popen):
+        result, ok = gateway.run_claude_for_job(gateway.get_job(job_id), threading.Event())
+
+    assert ok is True
+    assert result == "ok"
+    assert "--no-session-persistence" not in captured["cmd"]
+    assert "--allowedTools" in captured["cmd"]
+    assert "--resume" not in captured["cmd"]
+    assert "--append-system-prompt" in captured["cmd"]
+    system_prompt = captured["cmd"][captured["cmd"].index("--append-system-prompt") + 1]
+    assert "Claude Code TUI" in system_prompt
+    assert "Web Search" in system_prompt
+    assert "官方日预报 URL" in system_prompt
+    assert captured["cwd"] == str(neutral_cwd)
+    prompt = captured["stdin"].data.decode("utf-8")
+    assert prompt == "今天上海天气怎么样？"
+
+
+def test_coding_prompt_keeps_active_session():
+    import gateway
+
+    session_id = gateway.create_session("ou_user1", "default", "coding-work")
+    with patch("gateway.send_reply"):
+        gateway.handle_event(make_event(event_id="code1", message_id="m1", content="继续修复登录超时 bug"))
+
+    job = gateway.get_job(1)
+
+    assert job["session_id"] == session_id
 
 
 def test_diff_command_returns_git_summary():
@@ -112,58 +264,22 @@ def test_test_command_auto_detects_and_queues_job(tmp_path):
     assert "已创建任务" in mock_reply.call_args[0][1]
 
 
-def test_custom_test_requires_approval():
-    import gateway
-
-    with patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(make_event(content="!test npm run slow"))
-
-    approvals = gateway.list_pending_approvals("ou_user1")
-    assert len(approvals) == 1
-    assert approvals[0]["action"] == "custom_test"
-    assert "需要审批" in mock_reply.call_args[0][1]
-    assert gateway.list_recent_jobs("ou_user1") == []
-
-
-def test_approve_custom_test_creates_test_job():
-    import gateway
-
-    approval_id = gateway.create_approval(
-        "ou_user1",
-        "om_1",
-        "default",
-        "custom_test",
-        {"command": [sys.executable, "-c", "print('ok')"]},
-    )
-
-    with patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(make_event(content=f"!approve {approval_id}"))
-
-    job = gateway.list_recent_jobs("ou_user1", 1)[0]
-    assert job["job_type"] == "test"
-    assert json.loads(job["command"])[0] == sys.executable
-    assert gateway.get_approval(approval_id)["status"] == "approved"
-    assert "创建任务" in mock_reply.call_args[0][1]
-
-
 def test_slash_delivery_commands_forward_to_claude_code():
     import gateway
 
     with patch("gateway.send_reply") as mock_reply:
         gateway.handle_event(make_event(event_id="c1", message_id="m1", content="/commit test commit"))
 
-    assert gateway.list_pending_approvals("ou_user1") == []
     job = gateway.list_recent_jobs("ou_user1", 1)[0]
     assert job["job_type"] == "claude"
     assert job["prompt"] == "/commit test commit"
-    assert "已创建任务" in mock_reply.call_args[0][1]
+    assert job["status"] == "queued"
+    assert job["notification_mode"] == "quiet"
+    mock_reply.assert_not_called()
 
 
-def test_dashboard_shows_pending_approval_and_session():
+def test_dashboard_stays_focused_on_core_controls():
     import gateway
-
-    gateway.create_session("ou_user1", "default", "morning")
-    gateway.create_approval("ou_user1", "om_1", "default", "custom_test", {"command": ["pytest"]})
 
     with patch("gateway.git_worktree_summary", return_value=(True, "clean", 0)), \
          patch("gateway.git_current_branch", return_value="main"), \
@@ -172,10 +288,10 @@ def test_dashboard_shows_pending_approval_and_session():
         text = gateway.format_dashboard("ou_user1")
 
     assert "Mobile Coding Dashboard" in text
-    assert "morning" in text
-    assert "custom_test" in text
     assert "建议下一步" in text
-    assert "`!approvals`" in text
+    assert "`!doctor`" in text
+    assert "`!sessions`" not in text
+    assert "待审批" not in text
 
 
 def test_dashboard_recommends_retry_for_failed_job():
@@ -229,25 +345,20 @@ def test_retry_chain_success_hides_ancestor_failure():
     assert gateway.retry_chain_has_success(second_id) is True
 
 
-def test_dashboard_hides_failed_job_when_newer_equivalent_succeeded():
+def test_dashboard_hides_failed_job_when_newer_same_prompt_succeeded():
     import gateway
 
-    old_prompt = (
-        "只读分析并输出实施计划，不要修改文件、不要运行会改变仓库状态的命令。\n"
-        "目标：只读分析 gateway.py 的命令路由，输出下一步改进计划，不要修改文件"
-    )
-    new_prompt = "只读分析 gateway.py 的命令路由，输出下一步改进计划，不要修改文件"
-    old_id = gateway.create_job("ou_user1", "om_1", old_prompt, "default", gateway.PROJECTS["default"])
+    prompt = "fix login timeout"
+    old_id = gateway.create_job("ou_user1", "om_1", prompt, "default", gateway.PROJECTS["default"])
     gateway.update_job(old_id, status="failed", finished_at=gateway._now(), result="timeout")
     new_id = gateway.create_job(
         "ou_user1",
         "om_2",
-        new_prompt,
+        prompt,
         "default",
         gateway.PROJECTS["default"],
-        job_type="plan",
     )
-    gateway.update_job(new_id, status="succeeded", finished_at=gateway._now(), result="plan ok")
+    gateway.update_job(new_id, status="succeeded", finished_at=gateway._now(), result="fixed")
 
     with patch("gateway.git_worktree_summary", return_value=(True, "clean", 0)), \
          patch("gateway.git_current_branch", return_value="main"):
@@ -256,26 +367,6 @@ def test_dashboard_hides_failed_job_when_newer_equivalent_succeeded():
     assert f"#{new_id} `succeeded`" in text
     assert f"`!retry {old_id}`" not in text
     assert "最近失败：\n无" in text
-
-
-def test_morning_report_lists_recent_jobs_and_audit():
-    import gateway
-
-    job_id = gateway.create_job(
-        "ou_user1",
-        "om_1",
-        "daily\nwith multiline prompt",
-        "default",
-        gateway.PROJECTS["default"],
-    )
-    gateway.log_audit("ou_user1", "test.audit", "default", "job", job_id, "hello\nwith detail")
-
-    text = gateway.format_morning_report("ou_user1")
-
-    assert "daily with multiline prompt" in text
-    assert "daily\nwith multiline prompt" not in text
-    assert "test.audit" in text
-    assert "hello with detail" in text
 
 
 def test_command_job_runner_executes_process():
@@ -305,13 +396,12 @@ def test_pr_and_ci_commands_are_not_gateway_core():
         gateway.handle_event(make_event(event_id="p1", message_id="m1", content="/pr Add gateway workflow"))
         gateway.handle_event(make_event(event_id="p2", message_id="m2", content="/ci"))
 
-    replies = [call.args[1] for call in mock_reply.call_args_list]
-    assert all("已创建任务" in reply for reply in replies)
-    assert gateway.list_pending_approvals("ou_user1") == []
+    mock_reply.assert_not_called()
     jobs = gateway.list_recent_jobs("ou_user1", 2)
     prompts = {job["prompt"] for job in jobs}
     assert "/pr Add gateway workflow" in prompts
     assert "/ci" in prompts
+    assert all(job["notification_mode"] == "quiet" for job in jobs)
 
 
 def test_retry_failed_job_creates_new_queued_job():
@@ -356,42 +446,21 @@ def test_job_completion_includes_next_actions_for_failure():
     assert f"!logs {job_id}" in text
 
 
-def test_plan_timeout_completion_suggests_smaller_goal():
+def test_native_plan_completion_does_not_suggest_removed_gateway_plan_command():
     import gateway
 
     job_id = gateway.create_job(
         "ou_user1",
         "om_1",
-        "plan the whole gateway",
+        "/plan feature",
         "default",
         gateway.PROJECTS["default"],
-        job_type="plan",
-    )
-    gateway.update_job(job_id, status="failed", finished_at=gateway._now(), result="任务执行超时")
-
-    text = gateway.format_job_completion(job_id)
-
-    assert "!plan <更具体目标>" in text
-    assert f"!retry {job_id}" in text
-
-
-def test_job_completion_includes_plan_followup():
-    import gateway
-
-    job_id = gateway.create_job(
-        "ou_user1",
-        "om_1",
-        "plan feature",
-        "default",
-        gateway.PROJECTS["default"],
-        job_type="plan",
     )
     gateway.update_job(job_id, status="succeeded", finished_at=gateway._now(), result="plan ok")
 
     text = gateway.format_job_completion(job_id)
 
-    assert "执行计划" in text
-    assert "直接发送下一步任务" in text
+    assert "!plan" not in text
 
 
 def test_doctor_command_reports_control_plane_health():
@@ -461,19 +530,19 @@ def test_slash_plan_is_forwarded_to_claude_code():
     job = gateway.list_recent_jobs("ou_user1", 1)[0]
     assert job["job_type"] == "claude"
     assert job["prompt"] == "/plan inspect router"
-    assert "已创建任务" in mock_reply.call_args[0][1]
+    assert job["status"] == "queued"
+    assert job["notification_mode"] == "quiet"
+    mock_reply.assert_not_called()
 
 
-def test_bang_plan_queues_gateway_quick_plan_job():
+def test_bang_plan_is_removed_from_gateway_commands():
     import gateway
 
     with patch("gateway.send_reply") as mock_reply:
         gateway.handle_event(make_event(content="!plan inspect router"))
 
-    job = gateway.list_recent_jobs("ou_user1", 1)[0]
-    assert job["job_type"] == "plan"
-    assert job["prompt"] == "inspect router"
-    assert "已创建任务" in mock_reply.call_args[0][1]
+    assert gateway.list_recent_jobs("ou_user1") == []
+    assert "未知网关命令" in mock_reply.call_args[0][1]
 
 
 def test_slash_insights_is_forwarded_to_claude_code():
@@ -487,25 +556,38 @@ def test_slash_insights_is_forwarded_to_claude_code():
     assert job["prompt"] == "/insights"
 
 
-def test_plan_job_uses_restricted_claude_flags():
+def test_native_plan_uses_cli_plan_mode_without_gateway_summary():
     import gateway
 
+    session_id = gateway.create_session("ou_user1", "default", "slash-session")
+    gateway.update_session_from_job(
+        gateway.create_job(
+            "ou_user1",
+            "om_prev",
+            "previous task",
+            "default",
+            gateway.PROJECTS["default"],
+            session_id=session_id,
+        ),
+        "previous summary",
+    )
+    gateway.set_session_claude_session_id(session_id, "22222222-2222-2222-2222-222222222222")
     job_id = gateway.create_job(
         "ou_user1",
         "om_1",
-        "plan work",
+        "/plan inspect README",
         "default",
         gateway.PROJECTS["default"],
-        job_type="plan",
+        session_id=session_id,
     )
-    job = gateway.get_job(job_id)
-
     captured = {}
 
     class DoneProc:
         pid = 1
         returncode = 0
-        stdin = FakeStdin()
+
+        def __init__(self):
+            self.stdin = FakeStdin()
 
         def poll(self):
             return 0
@@ -514,25 +596,68 @@ def test_plan_job_uses_restricted_claude_flags():
             return ('{"result":"ok"}', "")
 
     def fake_popen(cmd, cwd):
+        proc = DoneProc()
         captured["cmd"] = cmd
-        return DoneProc()
+        captured["stdin"] = proc.stdin
+        return proc
 
     with patch("gateway._popen_claude", side_effect=fake_popen):
-        result, ok = gateway.run_claude_for_job(job, threading.Event())
+        result, ok = gateway.run_claude_for_job(gateway.get_job(job_id), threading.Event())
 
     assert ok is True
     assert result == "ok"
+    prompt = captured["stdin"].data.decode("utf-8")
+    assert prompt == "inspect README"
+    assert "/plan" not in prompt
+    assert "previous summary" not in prompt
+    assert "用户本轮请求" not in prompt
     cmd = captured["cmd"]
+    assert "--resume" in cmd
+    assert cmd[cmd.index("--resume") + 1] == "22222222-2222-2222-2222-222222222222"
     assert "--permission-mode" in cmd
-    assert "plan" in cmd
-    assert "--tools" in cmd
-    assert cmd[cmd.index("--tools") + 1] == ""
-    assert cmd[cmd.index("--max-turns") + 1] == "1"
-    assert "--bare" in cmd
-    assert "--no-session-persistence" in cmd
-    assert "--effort" in cmd
-    assert "low" in cmd
-    assert "--max-budget-usd" in cmd
+    assert cmd[cmd.index("--permission-mode") + 1] == "plan"
+    assert "--tools" not in cmd
+    assert "--bare" not in cmd
+
+
+def test_native_non_plan_slash_does_not_force_plan_mode():
+    import gateway
+
+    job_id = gateway.create_job(
+        "ou_user1",
+        "om_1",
+        "/insights",
+        "default",
+        gateway.PROJECTS["default"],
+    )
+    captured = {}
+
+    class DoneProc:
+        pid = 1
+        returncode = 0
+
+        def __init__(self):
+            self.stdin = FakeStdin()
+
+        def poll(self):
+            return 0
+
+        def communicate(self, timeout=None):
+            return ('{"result":"ok"}', "")
+
+    def fake_popen(cmd, cwd):
+        proc = DoneProc()
+        captured["cmd"] = cmd
+        captured["stdin"] = proc.stdin
+        return proc
+
+    with patch("gateway._popen_claude", side_effect=fake_popen):
+        result, ok = gateway.run_claude_for_job(gateway.get_job(job_id), threading.Event())
+
+    assert ok is True
+    assert result == "ok"
+    assert captured["stdin"].data.decode("utf-8") == "/insights"
+    assert "--permission-mode" not in captured["cmd"]
 
 
 def test_normal_job_passes_claude_mcp_and_allowed_tool_flags(monkeypatch):
@@ -617,6 +742,51 @@ def test_claude_session_id_is_saved_from_claude_output():
     assert gateway.get_session(session_id)["claude_session_id"] == claude_session_id
 
 
+def test_failed_claude_run_clears_bound_session():
+    import gateway
+
+    session_id = gateway.create_session("ou_user1", "default", "park-dev")
+    gateway.set_session_claude_session_id(session_id, "22222222-2222-2222-2222-222222222222")
+    job_id = gateway.create_job(
+        "ou_user1",
+        "om_1",
+        "continue the implementation",
+        "default",
+        gateway.PROJECTS["default"],
+        session_id=session_id,
+    )
+
+    class FailedProc:
+        pid = 1
+        returncode = 1
+
+        def __init__(self):
+            self.stdin = FakeStdin()
+
+        def poll(self):
+            return 0
+
+        def communicate(self, timeout=None):
+            return (
+                json.dumps({
+                    "type": "result",
+                    "subtype": "error_max_turns",
+                    "is_error": True,
+                    "terminal_reason": "max_turns",
+                    "session_id": "33333333-3333-3333-3333-333333333333",
+                    "errors": ["Reached maximum number of turns (20)"],
+                }),
+                "",
+            )
+
+    with patch("gateway._popen_claude", return_value=FailedProc()):
+        result, ok = gateway.run_claude_for_job(gateway.get_job(job_id), threading.Event())
+
+    assert ok is False
+    assert "达到最大轮数" in result
+    assert gateway.get_session(session_id)["claude_session_id"] is None
+
+
 def test_claude_session_resume_flag_is_used_when_bound():
     import gateway
 
@@ -661,45 +831,29 @@ def test_claude_session_resume_flag_is_used_when_bound():
     assert "--name" not in cmd
 
 
-def test_sessions_show_claude_binding():
+def test_polluted_session_history_is_not_resumed():
     import gateway
 
-    first_id = gateway.create_session("ou_user1", "default", "new-session")
-    second_id = gateway.create_session("ou_user1", "default", "bound-session")
-    gateway.set_session_claude_session_id(second_id, "33333333-3333-3333-3333-333333333333")
-
-    text = gateway.format_sessions("ou_user1")
-
-    assert f"#{first_id} `new-session` active claude=new" in text
-    assert f"#{second_id} `bound-session` active claude=bound" in text
-
-
-def test_plan_job_preloads_context_from_mentioned_file(tmp_path):
-    import gateway
-
-    source = tmp_path / "gateway.py"
-    source.write_text(
-        "\n".join([
-            "def helper():",
-            "    pass",
-            "",
-            "def handle_command(sender_id, message_id, text):",
-            "    if command == '/diff':",
-            "        return True",
-        ]),
-        encoding="utf-8",
-    )
-    gateway.PROJECTS = {"default": str(tmp_path)}
-    gateway.init_db()
+    session_id = gateway.create_session("ou_user1", "default", "park-dev")
+    gateway.set_session_claude_session_id(session_id, "22222222-2222-2222-2222-222222222222")
+    with gateway._db_lock, gateway._connect() as conn:
+        conn.execute(
+            "UPDATE sessions SET summary = ? WHERE id = ?",
+            (
+                "- #1 产品原则 => 直接发送自然语言\n"
+                "- #2 天气 => 我无法查询实时天气信息（网络搜索权限未开启）。",
+                session_id,
+            ),
+        )
+        conn.commit()
     job_id = gateway.create_job(
         "ou_user1",
         "om_1",
-        "只读分析 gateway.py 的命令路由",
+        "继续优化默认体验",
         "default",
-        str(tmp_path),
-        job_type="plan",
+        gateway.PROJECTS["default"],
+        session_id=session_id,
     )
-
     captured = {}
 
     class DoneProc:
@@ -713,10 +867,11 @@ def test_plan_job_preloads_context_from_mentioned_file(tmp_path):
             return 0
 
         def communicate(self, timeout=None):
-            return ('{"result":"ok"}', "")
+            return ('{"result":"ok","session_id":"33333333-3333-3333-3333-333333333333"}', "")
 
     def fake_popen(cmd, cwd):
         proc = DoneProc()
+        captured["cmd"] = cmd
         captured["stdin"] = proc.stdin
         return proc
 
@@ -725,33 +880,9 @@ def test_plan_job_preloads_context_from_mentioned_file(tmp_path):
 
     assert ok is True
     assert result == "ok"
+    cmd = captured["cmd"]
     prompt = captured["stdin"].data.decode("utf-8")
-    assert "只读上下文" in prompt
-    assert "def handle_command" in prompt
-
-
-def test_legacy_plan_prompt_is_unwrapped_before_execution(tmp_path):
-    import gateway
-
-    (tmp_path / "gateway.py").write_text("def handle_command():\n    pass\n", encoding="utf-8")
-    legacy_prompt = (
-        "只读分析并输出实施计划，不要修改文件、不要运行会改变仓库状态的命令。\n"
-        "请优先阅读最相关的 1-3 个文件，在 90 秒内给出简洁计划。\n"
-        "输出限制：最多 8 条 bullet，每条不超过 40 个汉字；不要做大范围代码扫描。\n"
-        "目标：只读分析 gateway.py 的命令路由，输出下一步改进计划，不要修改文件"
-    )
-    gateway.PROJECTS = {"default": str(tmp_path)}
-    gateway.init_db()
-    job_id = gateway.create_job(
-        "ou_user1",
-        "om_1",
-        legacy_prompt,
-        "default",
-        str(tmp_path),
-        job_type="plan",
-    )
-
-    prompt = gateway.build_plan_prompt(gateway.get_job(job_id))
-
-    assert "用户目标：\n只读分析 gateway.py 的命令路由" in prompt
-    assert prompt.count("90 秒") == 0
+    assert "--resume" not in cmd
+    assert "直接发送自然语言" in prompt
+    assert "网络搜索权限未开启" not in prompt
+    assert gateway.get_session(session_id)["claude_session_id"] == "33333333-3333-3333-3333-333333333333"

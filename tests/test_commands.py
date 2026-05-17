@@ -1,65 +1,65 @@
-"""测试第一阶段命令路由：项目、状态、取消、显式运行。"""
+"""Tests for the small Gateway command surface."""
 
 from unittest.mock import patch
 
 from tests.conftest import make_event
 
 
-def test_project_command_switches_active_project(tmp_path):
+def test_help_lists_only_core_gateway_commands():
     import gateway
 
-    gateway.PROJECTS = {
-        "default": str(tmp_path / "default"),
-        "api": str(tmp_path / "api"),
-    }
-    gateway.init_db()
+    text = gateway.format_help()
+
+    for command in ("!dashboard", "!doctor", "!cancel", "!diff", "!test", "!logs", "!retry"):
+        assert command in text
+
+    for removed in (
+        "!status",
+        "!project",
+        "!projects",
+        "!sessions",
+        "!new-session",
+        "!session",
+        "!close-session",
+        "!approvals",
+        "!approve",
+        "!reject",
+        "!plan",
+        "!morning",
+    ):
+        assert removed not in text
+
+
+def test_removed_bang_commands_are_not_routed():
+    import gateway
+
+    removed_commands = [
+        "!status",
+        "!project api",
+        "!projects",
+        "!sessions",
+        "!new-session feature-x",
+        "!session feature-x",
+        "!close-session",
+        "!approvals",
+        "!approve 1",
+        "!reject 1",
+        "!plan inspect router",
+        "!run implement queue",
+        "!new implement queue",
+        "!morning",
+        "!h",
+        "!dash",
+    ]
 
     with patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(make_event(content="!project api"))
+        for index, command in enumerate(removed_commands):
+            gateway.handle_event(make_event(event_id=f"removed-{index}", message_id=f"m-{index}", content=command))
 
-    assert gateway.get_active_project("ou_user1")[0] == "api"
-    assert "已切换到项目 `api`" in mock_reply.call_args[0][1]
-
-
-def test_projects_command_lists_whitelist(tmp_path):
-    import gateway
-
-    gateway.PROJECTS = {
-        "default": str(tmp_path / "default"),
-        "web": str(tmp_path / "web"),
-    }
-    gateway.init_db()
-
-    with patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(make_event(content="!projects"))
-
-    sent = mock_reply.call_args[0][1]
-    assert "`default`" in sent
-    assert "`web`" in sent
-
-
-def test_status_command_shows_job_detail():
-    import gateway
-
-    job_id = gateway.create_job("ou_user1", "om_001", "build feature", "default", gateway.PROJECTS["default"])
-
-    with patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(make_event(content=f"!status {job_id}"))
-
-    sent = mock_reply.call_args[0][1]
-    assert f"任务 #{job_id}" in sent
-    assert "build feature" in sent
-
-
-def test_status_does_not_requeue_running_job():
-    import gateway
-
-    job_id = gateway.create_job("ou_user1", "om_001", "running task", "default", gateway.PROJECTS["default"])
-    gateway.update_job(job_id, status="running")
-
-    gateway.format_status("ou_user1")
-
-    assert gateway.get_job(job_id)["status"] == "running"
+    assert gateway.list_recent_jobs("ou_user1") == []
+    assert mock_reply.call_count == len(removed_commands)
+    for call in mock_reply.call_args_list:
+        assert "未知网关命令" in call.args[1]
 
 
 def test_cancel_command_cancels_queued_job():
@@ -74,30 +74,14 @@ def test_cancel_command_cancels_queued_job():
     assert gateway.get_job(job_id)["status"] == "cancelled"
 
 
-def test_run_command_queues_prompt():
+def test_test_command_with_arg_does_not_create_custom_approval():
     import gateway
 
     with patch("gateway.send_reply") as mock_reply:
-        gateway.handle_event(make_event(content="!run implement queue"))
+        gateway.handle_event(make_event(content="!test npm run slow"))
 
-    assert "已创建任务 #1" in mock_reply.call_args[0][1]
-    job = gateway.list_recent_jobs("ou_user1")[0]
-    assert job["prompt"] == "implement queue"
-    assert job["status"] == "queued"
-
-
-def test_run_command_replies_before_job_is_queueable():
-    import gateway
-
-    def inspect_job_during_reply(*args, **kwargs):
-        job = gateway.list_recent_jobs("ou_user1", 1)[0]
-        assert job["status"] == "created"
-        return True
-
-    with patch("gateway.send_reply", side_effect=inspect_job_during_reply):
-        gateway.handle_event(make_event(content="!run implement safely"))
-
-    assert gateway.list_recent_jobs("ou_user1", 1)[0]["status"] == "queued"
+    assert gateway.list_recent_jobs("ou_user1") == []
+    assert "只运行自动识别" in mock_reply.call_args[0][1]
 
 
 def test_slash_command_is_forwarded_to_claude_code():
@@ -109,7 +93,9 @@ def test_slash_command_is_forwarded_to_claude_code():
     job = gateway.list_recent_jobs("ou_user1", 1)[0]
     assert job["job_type"] == "claude"
     assert job["prompt"] == "/plan"
-    assert "已创建任务" in mock_reply.call_args[0][1]
+    assert job["status"] == "queued"
+    assert job["notification_mode"] == "quiet"
+    mock_reply.assert_not_called()
 
 
 def test_unknown_bang_command_does_not_create_claude_job():

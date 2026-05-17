@@ -67,8 +67,23 @@ def test_call_claude_error_returncode():
     with patch("gateway.subprocess.run", return_value=mock_result):
         import gateway
         out = gateway.call_claude("test")
-        assert "执行出错" in out
+        assert "执行失败" in out
         assert "some error detail here" in out
+
+
+def test_parse_claude_json_error_max_turns_with_empty_stderr():
+    import gateway
+
+    stdout = (
+        '{"type":"result","subtype":"error_max_turns","is_error":true,'
+        '"terminal_reason":"max_turns","errors":["Reached maximum number of turns (10)"]}'
+    )
+
+    out = gateway._parse_claude_output(1, stdout, "")
+
+    assert "达到最大轮数" in out
+    assert "Reached maximum number of turns" in out
+    assert "执行出错" not in out
 
 
 def test_call_claude_timeout():

@@ -1,44 +1,57 @@
-# Stage 2-4 Feishu Verification Plan
+# Feishu Gateway Manual Verification
 
 Run these from the Feishu mobile bot after the gateway is started on the office PC.
 Use project `gateway` unless another project has been whitelisted with `LARK_PROJECTS`.
 
-## Stage 2: Daily Mobile Control
+## Core Gateway Commands
 
-1. Send `!dashboard`
-   - Expect: active project, branch, worker status, active jobs, pending approvals.
-2. Send `!doctor`
-   - Expect: worker, SQLite, Feishu event bus, Claude Code, sender allowlist, and project allowlist checks.
-3. Send `!new-session park-dev`
-   - Expect: a new session id and confirmation that it is active. No silent success.
-4. Send `!sessions`
-   - Expect: `park-dev` marked as the active session.
-5. Send `/plan`
-   - Expect: a Claude Code job is created with `/plan` preserved as the prompt.
-6. Send `!plan 只读分析 gateway.py 的命令路由，输出下一步改进计划，不要修改文件`
-   - Expect: a gateway quick-plan job is created and should finish within the shorter plan timeout.
-7. Send `!diff`
-   - Expect: git branch, short status, unstaged diff stat, staged diff stat. Line-ending warnings such as `LF will be replaced by CRLF` should not appear.
-8. Send `!test`
-   - Expect: a background test job. For this repo it should auto-detect `python -m pytest -q`.
+1. Send `!help`.
+   - Expect: only the core commands are listed: `!dashboard`, `!doctor`, `!cancel`, `!diff`, `!test`, `!logs`, and `!retry`.
+   - Removed commands such as `!status`, `!plan`, `!sessions`, `!project`, `!approve`, and `!morning` must not appear.
 
-## Stage 3: Approval And Safety
+2. Send `!dashboard`.
+   - Expect: current project, branch, Worker/Watchdog status, worktree summary, active jobs, recent failures, latest test, and concise next-step recommendations.
+   - It should not expose session management or approval concepts.
 
-1. Send `!test python -m pytest -q`
-   - Expect: a pending approval, not an immediate job.
-2. Send `!approvals`
-   - Expect: the pending custom test approval.
-3. Send `!reject <approval-id>`
-   - Expect: approval becomes rejected and no job is created.
-4. Send a long read-only natural-language job, then `!cancel <job-id>`
+3. Send `!doctor`.
+   - Expect: Worker, Watchdog, SQLite, Feishu event bus, Claude Code, sender allowlist, and project allowlist checks.
+
+4. Send `!diff`.
+   - Expect: git branch, short status, unstaged diff stat, staged diff stat.
+   - Line-ending warnings such as `LF will be replaced by CRLF` should not appear.
+
+5. Send `!test`.
+   - Expect: a background test job using the auto-detected project test command.
+
+6. Send `!test npm run slow`.
+   - Expect: no approval is created and no custom command job is queued.
+   - The reply should say `!test` only runs auto-detected tests and custom commands should be requested in natural language.
+
+## Claude Code Experience
+
+1. Send a plain natural-language request.
+   - Expect: one quiet final reply, without task-created/task-started/task-succeeded wrappers.
+
+2. Send `/plan read README and suggest one smallest onboarding improvement`.
+   - Expect: Claude Code plan-mode behavior through the CLI equivalent path.
+   - The reply should be quiet and should not mention Gateway job metadata.
+
+3. Send `/insights`.
+   - Expect: Claude Code handles it as a native slash command when supported by the CLI.
+
+4. Send `!plan read README`.
+   - Expect: unknown Gateway command. Users should use `/plan`.
+
+## Recovery Commands
+
+1. Retry an existing failed job with `!retry <id>`.
+   - Expect: a new queued job is created. Use `!dashboard` and `!logs <new_id>` to inspect it.
+
+2. Start a long-running task, then send `!cancel <id>` or `!cancel`.
    - Expect: the job reaches `cancelled`, not stuck in `cancelling`.
 
-## Stage 4: Production Workflow
-
-1. Send `!morning`
-   - Expect: recent jobs and recent audit entries, with long prompts compacted to one readable line.
-2. Send `只读总结当前改动，并说明应如何按项目原生流程提交 PR，不要修改文件`
-   - Expect: a Claude Code job. Commit, PR, CI, and code review should be handled by Claude Code / GitHub native workflows, not gateway-specific commands.
+3. Send `!logs <id>`.
+   - Expect: tail of the job log, including the Claude command, cwd, prompt, stdout, and stderr when available.
 
 ## Evidence To Capture
 
